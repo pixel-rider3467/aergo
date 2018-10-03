@@ -15416,7 +15416,7 @@ SQLITE_PRIVATE char * pragma_get_branch_list(lmdb *lmdb);
 #if 0
 SQLITE_PRIVATE int    pragma_set_current_branch(sqlite3 *db, int iDb, char *zBranch, u32 iCommit);
 SQLITE_PRIVATE char * pragma_get_current_branch(sqlite3 *db, int iDb, Parse *pParse);
-SQLITE_PRIVATE int    pragma_new_branch(sqlite3 *db, int iDb, char *zBranchName, char *zSourceBranch, u32 iSourceCommit);
+SQLITE_PRIVATE int    pragma_new_branch(sqlite3 *db, int iDb, char *zBranchName, char *zSourceBranch, char *zSourceCommit);
 SQLITE_PRIVATE int    pragma_rename_branch(sqlite3 *db, int iDb, char *old_name, char *new_name);
 SQLITE_PRIVATE int    pragma_truncate_branch(sqlite3 *db, int iDb, char *name, u32 to_commit);
 SQLITE_PRIVATE int    pragma_delete_branch(sqlite3 *db, int iDb, char *name);
@@ -25550,6 +25550,8 @@ SQLITE_API extern int sqlite3_open_file_count;
 
 #ifdef __CYGWIN__
 # include <sys/cygwin.h>
+#endif
+#if defined(__CYGWIN__) | defined(__MINGW32__)
 # include <errno.h> /* amalgamator: dontcache */
 #endif
 
@@ -50405,6 +50407,7 @@ struct Pager {
   ** Branch support members
   ***************************************************************************/
   u8 useBranches;              /* ... */
+  i64 max_db_size;             /* ... */
   lmdb *lmdb;                  /* ... */
 };
 
@@ -53613,10 +53616,12 @@ SQLITE_PRIVATE int sqlite3PagerReadFileheader(Pager *pPager, int N, unsigned cha
     u8 *pData;
     rc = sqlite3BranchInit(pPager);
     sqlite3BranchBeginReadTransaction(pPager->lmdb, 1, NULL);
-    rc = sqlite3BranchGetPage(pPager->lmdb, 1, &pData);
+    if( rc==SQLITE_OK ){
+      rc = sqlite3BranchGetPage(pPager->lmdb, 1, &pData);
+    }
     if( rc==SQLITE_OK ){
       memcpy(pDest, pData, N);
-    } else {
+    } else if( rc==SQLITE_NOTFOUND ){
       rc = SQLITE_OK;  // SQLITE_IOERR_SHORT_READ;
     }
     sqlite3BranchEndReadTransaction(pPager->lmdb);
@@ -54613,8 +54618,16 @@ SQLITE_PRIVATE int sqlite3PagerOpen(
 
   if( strcmp(pVfs->zName,"null")==0 ){
   //if( sqlite3_uri_boolean(zFilename,"branches",0) ){
+    char *zMaxDbSize;
     pPager->useBranches = 1;
     pPager->journalMode = PAGER_JOURNALMODE_BRANCHES;
+    zMaxDbSize = (char*) sqlite3_uri_parameter(zFilename, "max_db_size");
+    if( zMaxDbSize ){
+      sqlite3Atoi64(zMaxDbSize, &pPager->max_db_size, sqlite3Strlen30(zMaxDbSize), SQLITE_UTF8);
+    }
+    if( pPager->max_db_size==0 ){
+      pPager->max_db_size = 512*1024*1024;
+    }
   }
 
   /* Open the pager file.
@@ -61537,6 +61550,108 @@ SQLITE_PRIVATE Btree * getBtreeFromiDb(sqlite3 *db, int iDb);
 SQLITE_PRIVATE Pager * getPagerFromBtree(Btree *pBtree);
 
 /*
+** Returns the LMDB error code converted to SQLite
+*/
+SQLITE_PRIVATE int lmdb_error(int rc){
+
+  BRANCHTRACE("lmdb error: %d", rc);
+
+  switch( rc ){
+
+    /** key/data pair already exists */
+    //case MDB_KEYEXIST:
+    //  return SQLITE_ ;
+
+    /** key/data pair not found (EOF) */
+    case MDB_NOTFOUND:
+      return SQLITE_NOTFOUND;
+
+    /** Requested page not found - this usually indicates corruption */
+    case MDB_PAGE_NOTFOUND:
+    /** Located page was wrong type */
+    case MDB_CORRUPTED:
+      return SQLITE_CORRUPT;
+
+    /** Update of meta page failed or environment had fatal error */
+    case MDB_PANIC:
+      return SQLITE_IOERR;
+
+    /** Environment version mismatch */
+    case MDB_VERSION_MISMATCH:
+    /** File is not a valid LMDB file */
+    case MDB_INVALID:
+      return SQLITE_NOTADB;
+
+    /** Environment mapsize reached */
+    case MDB_MAP_FULL:
+    /** Database contents grew beyond environment mapsize */
+    case MDB_MAP_RESIZED:
+      return SQLITE_FULL;
+
+    /** Environment maxdbs reached */
+    case MDB_DBS_FULL:
+    /** Environment maxreaders reached */
+    case MDB_READERS_FULL:
+    /** Too many TLS keys in use - Windows only */
+    case MDB_TLS_FULL:
+    /** Txn has too many dirty pages */
+    case MDB_TXN_FULL:
+      return SQLITE_INTERRUPT;
+
+    /** Cursor stack too deep - internal error */
+    case MDB_CURSOR_FULL:
+    /** Page has not enough space - internal error */
+    case MDB_PAGE_FULL:
+    /** Operation and DB incompatible, or DB type changed. This can mean:
+     *	<ul>
+     *	<li>The operation expects an #MDB_DUPSORT / #MDB_DUPFIXED database.
+     *	<li>Opening a named DB when the unnamed DB has #MDB_DUPSORT / #MDB_INTEGERKEY.
+     *	<li>Accessing a data record as a database, or vice versa.
+     *	<li>The database was dropped and recreated with different flags.
+     *	</ul>
+     */
+    case MDB_INCOMPATIBLE:
+    /** Invalid reuse of reader locktable slot */
+    case MDB_BAD_RSLOT:
+    /** The specified DBI was changed unexpectedly */
+    case MDB_BAD_DBI:
+      return SQLITE_INTERNAL;
+
+    /** Unsupported size of key/DB name/data, or wrong DUPFIXED size */
+    case MDB_BAD_VALSIZE:
+      return SQLITE_TOOBIG;
+
+    /** Transaction must abort, has a child, or is invalid */
+    case MDB_BAD_TXN:
+      return SQLITE_ABORT;
+
+    case ENOMEM:
+    case ENOEXEC:
+      return SQLITE_NOMEM;
+    case EPERM:
+      return SQLITE_PERM;
+    case EACCES:
+      return SQLITE_READONLY;
+    case ENOENT:
+      return SQLITE_CANTOPEN;
+    case EIO:
+      return SQLITE_IOERR;
+    case ENOSPC:
+      return SQLITE_FULL;
+    case EINVAL:
+      return SQLITE_INTERNAL;
+
+    case MDB_SUCCESS:
+      return SQLITE_OK;
+
+    default:
+      return SQLITE_ERROR;
+
+  }
+
+}
+
+/*
 ** Helper function to read string values from LMDB
 */
 SQLITE_PRIVATE int mdb_get_str(MDB_txn *txn, MDB_dbi dbi, char *keyname, char **pvalue){
@@ -61735,6 +61850,7 @@ SQLITE_PRIVATE int mdb_put_u32_u32(MDB_txn *txn, MDB_dbi dbi, u32 ikey, u32 ival
 */
 SQLITE_PRIVATE int sqlite3BranchInit(Pager *pPager){
   lmdb *lmdb;
+  int rc;
 
   BRANCHTRACE("sqlite3BranchInit");
 
@@ -61749,15 +61865,16 @@ SQLITE_PRIVATE int sqlite3BranchInit(Pager *pPager){
   BRANCHTRACE("sqlite3BranchInit - lmdb struct allocated");
 
   /* create and open the LMDB environment */
-  if( mdb_env_create(&lmdb->env) != MDB_SUCCESS ) goto loc_failed;
-  if( mdb_env_set_maxdbs(lmdb->env,1024) != MDB_SUCCESS ) goto loc_failed;
-  if( mdb_env_set_mapsize(lmdb->env,512*1024*1024) != MDB_SUCCESS ) goto loc_failed;
-  if( mdb_env_open(lmdb->env,pPager->zFilename,MDB_NOSUBDIR|MDB_NOTLS,0664)!=MDB_SUCCESS ) goto loc_failed;
+  if( (rc=mdb_env_create(&lmdb->env)) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc=mdb_env_set_maxdbs(lmdb->env,1024)) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc=mdb_env_set_mapsize(lmdb->env,pPager->max_db_size)) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc=mdb_env_open(lmdb->env,pPager->zFilename,MDB_NOSUBDIR|MDB_NOTLS,0664)) != MDB_SUCCESS ) goto loc_failed;
 
   /* open the main database */
-  if( mdb_txn_begin(lmdb->env, NULL, 0, &lmdb->txn) != MDB_SUCCESS ) goto loc_failed;
-  if( mdb_dbi_open(lmdb->txn, NULL, MDB_CREATE, &lmdb->main_db ) != MDB_SUCCESS ) goto loc_failed;
-  if( mdb_txn_commit(lmdb->txn) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc=mdb_txn_begin(lmdb->env, NULL, 0, &lmdb->txn)) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc=mdb_dbi_open(lmdb->txn, NULL, MDB_CREATE, &lmdb->main_db)) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc=mdb_txn_commit(lmdb->txn)) != MDB_SUCCESS ) goto loc_failed;
+  lmdb->txn = 0;
 
   /* store the page size */
   lmdb->pageSize = pPager->pageSize;
@@ -61774,7 +61891,7 @@ loc_failed:
     if( lmdb->env ) mdb_env_close(lmdb->env);
     sqlite3_free(lmdb);
   }
-  return SQLITE_ERROR;
+  return lmdb_error(rc);
 
 }
 
@@ -62010,20 +62127,23 @@ SQLITE_PRIVATE int load_branch(lmdb *lmdb, int branch_id){
   if( rc==MDB_NOTFOUND ){
     branch->id = 0;
     return SQLITE_OK;
-  }
+  } else if( rc!=MDB_SUCCESS ) goto loc_failed;
 
   /* the branch is in use so we must set its id... */
   branch->id = branch_id;
 
   /* ...and load the values */
-  if( (rc = get_branch_str(lmdb, branch_id, "name",          branch->name          )) != MDB_SUCCESS && rc!=MDB_NOTFOUND ) return SQLITE_ERROR;
-  if( (rc = get_branch_int(lmdb, branch_id, "source_branch", &branch->source_branch)) != MDB_SUCCESS && rc!=MDB_NOTFOUND ) return SQLITE_ERROR;
-  if( (rc = get_branch_u32(lmdb, branch_id, "source_commit", &branch->source_commit)) != MDB_SUCCESS && rc!=MDB_NOTFOUND ) return SQLITE_ERROR;
-  if( (rc = get_branch_u32(lmdb, branch_id, "last_commit",   &branch->last_commit  )) != MDB_SUCCESS && rc!=MDB_NOTFOUND ) return SQLITE_ERROR;
+  if( (rc = get_branch_str(lmdb, branch_id, "name",          branch->name          )) != MDB_SUCCESS && rc!=MDB_NOTFOUND ) goto loc_failed;
+  if( (rc = get_branch_int(lmdb, branch_id, "source_branch", &branch->source_branch)) != MDB_SUCCESS && rc!=MDB_NOTFOUND ) goto loc_failed;
+  if( (rc = get_branch_u32(lmdb, branch_id, "source_commit", &branch->source_commit)) != MDB_SUCCESS && rc!=MDB_NOTFOUND ) goto loc_failed;
+  if( (rc = get_branch_u32(lmdb, branch_id, "last_commit",   &branch->last_commit  )) != MDB_SUCCESS && rc!=MDB_NOTFOUND ) goto loc_failed;
 
   BRANCHTRACE("load_branch OK");
 
   return SQLITE_OK;
+
+loc_failed:
+  return lmdb_error(rc);
 
 }
 
@@ -62053,18 +62173,21 @@ SQLITE_PRIVATE int save_branch(lmdb *lmdb, int branch_id){
   }
 
   /* store the new values in the main db */
-  if( (rc = put_branch_str(lmdb, branch_id, "name",          branch->name         )) != MDB_SUCCESS ) return SQLITE_ERROR;
-  if( (rc = put_branch_int(lmdb, branch_id, "visible",       branch->visible      )) != MDB_SUCCESS ) return SQLITE_ERROR;
-  if( (rc = put_branch_int(lmdb, branch_id, "source_branch", branch->source_branch)) != MDB_SUCCESS ) return SQLITE_ERROR;
-  if( (rc = put_branch_u32(lmdb, branch_id, "source_commit", branch->source_commit)) != MDB_SUCCESS ) return SQLITE_ERROR;
-  if( (rc = put_branch_u32(lmdb, branch_id, "last_commit",   branch->last_commit  )) != MDB_SUCCESS ) return SQLITE_ERROR;
+  if( (rc = put_branch_str(lmdb, branch_id, "name",          branch->name         )) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc = put_branch_int(lmdb, branch_id, "visible",       branch->visible      )) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc = put_branch_int(lmdb, branch_id, "source_branch", branch->source_branch)) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc = put_branch_u32(lmdb, branch_id, "source_commit", branch->source_commit)) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc = put_branch_u32(lmdb, branch_id, "last_commit",   branch->last_commit  )) != MDB_SUCCESS ) goto loc_failed;
 
   /* store the max branch id */
-  if( (rc = mdb_put_int(lmdb->txn, lmdb->main_db, "last_branch_id", lmdb->num_branches)) != MDB_SUCCESS ) return SQLITE_ERROR;
+  if( (rc = mdb_put_int(lmdb->txn, lmdb->main_db, "last_branch_id", lmdb->num_branches)) != MDB_SUCCESS ) goto loc_failed;
 
   BRANCHTRACE("save_branch OK");
 
   return SQLITE_OK;
+
+loc_failed:
+  return lmdb_error(rc);
 
 }
 
@@ -62083,7 +62206,7 @@ SQLITE_PRIVATE int sqlite3BranchLoadArray(lmdb *lmdb){
 
   /* get the total number of branches */
   rc =  mdb_get_int(lmdb->txn, lmdb->main_db, "last_branch_id", &num_branches);
-  if( rc!=MDB_SUCCESS && rc!=MDB_NOTFOUND ) return SQLITE_ERROR;
+  if( rc!=MDB_SUCCESS && rc!=MDB_NOTFOUND ) return lmdb_error(rc);
 
   /* is the array already loaded? */
   if( !lmdb->branches ){
@@ -62158,12 +62281,13 @@ SQLITE_PRIVATE int sqlite3BranchOpen(lmdb *lmdb, int branch_id, int open_txn){
 
   if( open_txn ){
     /* we need a transaction to open the databases */
-    if( mdb_txn_begin(lmdb->env, NULL, 0, &lmdb->txn) != MDB_SUCCESS ) return SQLITE_ERROR;
+    rc = mdb_txn_begin(lmdb->env, NULL, 0, &lmdb->txn);
+    if( rc!=MDB_SUCCESS ) return lmdb_error(rc);
   }
 
   /* open the pages subdb and the maxpage subdb */
-  if( mdb_dbi_open(lmdb->txn, zPagesDb, MDB_CREATE               , &branch->pages_db ) != MDB_SUCCESS ) goto loc_failed;
-  if( mdb_dbi_open(lmdb->txn, zMaxPgDb, MDB_CREATE|MDB_INTEGERKEY, &branch->maxpg_db ) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc=mdb_dbi_open(lmdb->txn, zPagesDb, MDB_CREATE               , &branch->pages_db)) != MDB_SUCCESS ) goto loc_lmdb_failed;
+  if( (rc=mdb_dbi_open(lmdb->txn, zMaxPgDb, MDB_CREATE|MDB_INTEGERKEY, &branch->maxpg_db)) != MDB_SUCCESS ) goto loc_lmdb_failed;
 
   /* open the subdbs from the source branches recursively */
   if( branch->source_branch ){
@@ -62183,7 +62307,9 @@ SQLITE_PRIVATE int sqlite3BranchOpen(lmdb *lmdb, int branch_id, int open_txn){
 
   if( open_txn ){
     /* this will make the opened dbs available for later use */
-    if( mdb_txn_commit(lmdb->txn) != MDB_SUCCESS ) goto loc_failed;
+    rc = mdb_txn_commit(lmdb->txn);
+    lmdb->txn = 0;  /* the handle is closed even on failure */
+    if( rc!=MDB_SUCCESS ) goto loc_lmdb_failed;
   }
 
   if( !open_txn ){
@@ -62193,10 +62319,11 @@ SQLITE_PRIVATE int sqlite3BranchOpen(lmdb *lmdb, int branch_id, int open_txn){
   BRANCHTRACE("sqlite3BranchOpen - OK");
   return SQLITE_OK;
 
+loc_lmdb_failed:
+  rc = lmdb_error(rc);
 loc_failed:
-
   BRANCHTRACE("sqlite3BranchOpen - failed");
-  if( open_txn ){
+  if( open_txn && lmdb->txn ){
     mdb_txn_abort(lmdb->txn);
     lmdb->txn = 0;
   }
@@ -62245,6 +62372,20 @@ SQLITE_PRIVATE void sqlite3BranchCloseTempHandles(lmdb *lmdb){
 }
 
 /*
+** Mark the db handles as 'commited' so they don't need to be reopened.
+*/
+SQLITE_PRIVATE void sqlite3BranchCommitTempHandles(lmdb *lmdb){
+  int i;
+  if( !lmdb->branches ) return;
+  for( i=1; i <= lmdb->num_branches; i++ ){
+    branch_info *branch = &lmdb->branches[i];
+    if( branch->temp_db_handle ){
+      branch->temp_db_handle = 0;
+    }
+  }
+}
+
+/*
 ** Check if the db was modified since the last time it was loaded.
 ** Returns 0 if no modification and 1 if modified.
 */
@@ -62254,7 +62395,7 @@ SQLITE_PRIVATE int db_has_changed(lmdb *lmdb, int *pchanged, int *pchange_counte
 
   /* check the change_counter */
   rc = mdb_get_int(lmdb->txn, lmdb->main_db, "change_counter", &change_counter);
-  if( rc!=MDB_SUCCESS && rc!=MDB_NOTFOUND ) return SQLITE_ERROR;
+  if( rc!=MDB_SUCCESS && rc!=MDB_NOTFOUND ) return lmdb_error(rc);
 
   /* was the db modified by other connection? */
   if( rc==MDB_NOTFOUND || change_counter==lmdb->db_change_counter ){
@@ -62268,19 +62409,6 @@ SQLITE_PRIVATE int db_has_changed(lmdb *lmdb, int *pchanged, int *pchange_counte
   }
 
   return SQLITE_OK;
-}
-
-/*
-** Mark the db handles as 'commited' so they don't need to be reopened.
-*/
-SQLITE_PRIVATE void sqlite3BranchCommitTempHandles(lmdb *lmdb){
-  int i;
-  for( i=1; i <= lmdb->num_branches; i++ ){
-    branch_info *branch = &lmdb->branches[i];
-    if( branch->temp_db_handle ){
-      branch->temp_db_handle = 0;
-    }
-  }
 }
 
 /*
@@ -62307,7 +62435,8 @@ SQLITE_PRIVATE int sqlite3BranchBeginReadTransaction(lmdb *lmdb, int check_for_u
   if( lmdb->inReadTxn || lmdb->inWriteTxn ) return SQLITE_OK;
 
   /* open a new read transaction */
-  if( mdb_txn_begin(lmdb->env, NULL, MDB_RDONLY, &lmdb->txn) != MDB_SUCCESS ) return SQLITE_ERROR;
+  rc = mdb_txn_begin(lmdb->env, NULL, MDB_RDONLY, &lmdb->txn);
+  if( rc!=MDB_SUCCESS ) return lmdb_error(rc);
 
   if( !lmdb->branches || (check_for_updates && lmdb->singleConnection==0) ){
     /* check if the database was modified since the last loading */
@@ -62373,7 +62502,7 @@ SQLITE_PRIVATE void sqlite3BranchEndReadTransaction(lmdb *lmdb){
 ** There can only be a single writer active at a time.
 */
 SQLITE_PRIVATE int sqlite3BranchBeginWriteTransaction(lmdb *lmdb){
-  int changed, reopen_read_txn=0;
+  int rc, changed, reopen_read_txn=0;
 
   BRANCHTRACE("sqlite3BranchBeginWriteTransaction");
 
@@ -62389,9 +62518,10 @@ SQLITE_PRIVATE int sqlite3BranchBeginWriteTransaction(lmdb *lmdb){
   }
 
   /* open a new write transaction */
-  if( mdb_txn_begin(lmdb->env, NULL, 0, &lmdb->txn) != MDB_SUCCESS ){
+  rc = mdb_txn_begin(lmdb->env, NULL, 0, &lmdb->txn);
+  if( rc!=MDB_SUCCESS ){
     if( reopen_read_txn ) sqlite3BranchBeginReadTransaction(lmdb, 0, NULL);
-    return SQLITE_ERROR;
+    return lmdb_error(rc);
   }
 
   /* flag the open write transaction */
@@ -62432,9 +62562,12 @@ SQLITE_PRIVATE int sqlite3BranchEndWriteTransaction(lmdb *lmdb, int reopen_read_
   /* close the dbs that must be closed */
   sqlite3BranchCloseTempHandles(lmdb);
 
-  /* close the transaction */
-  mdb_txn_abort(lmdb->txn);
-  lmdb->txn = 0;
+  if( lmdb->txn ){
+    /* abort the transaction */
+    mdb_txn_abort(lmdb->txn);
+    lmdb->txn = 0;
+  }
+
   lmdb->inWriteTxn = 0;
 
   /* if this is not a SQLite transaction, exit here */
@@ -62449,6 +62582,7 @@ SQLITE_PRIVATE int sqlite3BranchEndWriteTransaction(lmdb *lmdb, int reopen_read_
 ** Commit a write transaction.
 */
 SQLITE_PRIVATE int sqlite3BranchCommitTransaction(lmdb *lmdb, int reopen_read_txn){
+  int rc;
 
   BRANCHTRACE("sqlite3BranchCommitTransaction");
 
@@ -62458,18 +62592,23 @@ SQLITE_PRIVATE int sqlite3BranchCommitTransaction(lmdb *lmdb, int reopen_read_tx
   if( !lmdb->inWriteTxn ) return SQLITE_OK;
 
   /* update the global change counter */
-  if( mdb_put_int(lmdb->txn, lmdb->main_db, "change_counter", lmdb->db_change_counter + 1) != MDB_SUCCESS ) return SQLITE_ERROR;
+  rc = mdb_put_int(lmdb->txn, lmdb->main_db, "change_counter", lmdb->db_change_counter + 1);
+  if( rc!=MDB_SUCCESS ) return lmdb_error(rc);
 
   /* commit the transaction */
-  if( mdb_txn_commit(lmdb->txn) != MDB_SUCCESS ) return SQLITE_ERROR;
-  lmdb->txn = 0;
-  lmdb->inWriteTxn = 0;
+  rc = mdb_txn_commit(lmdb->txn);
+  lmdb->txn = 0;  /* the handle is closed even on failure */
+
+  if( rc!=MDB_SUCCESS ) return lmdb_error(rc);
 
   /* update the change counter in memory */
   lmdb->db_change_counter++;
 
   /* close the dbs that must be closed */
   sqlite3BranchCommitTempHandles(lmdb);
+
+  /* flag that it is no more in a write transaction */
+  lmdb->inWriteTxn = 0;
 
   /* if this is not a SQLite transaction, exit here */
   if( !reopen_read_txn ) return SQLITE_OK;
@@ -62485,6 +62624,7 @@ SQLITE_PRIVATE int sqlite3BranchCommitTransaction(lmdb *lmdb, int reopen_read_tx
 ** Undo the changes made on the current transaction.
 */
 SQLITE_PRIVATE int sqlite3BranchUndoChanges(lmdb *lmdb){
+  int rc;
 
   BRANCHTRACE("sqlite3BranchUndoChanges");
 
@@ -62494,8 +62634,10 @@ SQLITE_PRIVATE int sqlite3BranchUndoChanges(lmdb *lmdb){
   if( !lmdb->inWriteTxn ) return SQLITE_OK;
 
   /* abort the current transaction */
-  mdb_txn_abort(lmdb->txn);
-  lmdb->txn = 0;
+  if( lmdb->txn ){
+    mdb_txn_abort(lmdb->txn);
+    lmdb->txn = 0;
+  }
 
   /* close the dbs that must be closed */
   sqlite3BranchCloseTempHandles(lmdb);
@@ -62506,7 +62648,8 @@ SQLITE_PRIVATE int sqlite3BranchUndoChanges(lmdb *lmdb){
   }
 
   /* open a new write transaction */
-  if( mdb_txn_begin(lmdb->env, NULL, 0, &lmdb->txn) != MDB_SUCCESS ) return SQLITE_ERROR;
+  rc = mdb_txn_begin(lmdb->env, NULL, 0, &lmdb->txn);
+  if( rc!=MDB_SUCCESS ) return lmdb_error(rc);
 
   return SQLITE_OK;
 
@@ -62551,9 +62694,10 @@ SQLITE_PRIVATE int sqlite3BranchGetMaxPage(
 
   branch->max_page = 0;
 
-  if( mdb_cursor_open(lmdb->txn, branch->pages_db, &cursor) != MDB_SUCCESS ) goto loc_exit;
+  rc = mdb_cursor_open(lmdb->txn, branch->pages_db, &cursor);
+  if( rc!=MDB_SUCCESS ) goto loc_failed;
 
-  switch( mdb_cursor_get(cursor, &key, &value, MDB_LAST) ){
+  switch( (rc=mdb_cursor_get(cursor, &key, &value, MDB_LAST)) ){
     case MDB_SUCCESS:
       /* check the key size */
       if( key.mv_size != PAGE_DB_KEY_SIZE ) goto loc_exit;
@@ -62566,7 +62710,7 @@ SQLITE_PRIVATE int sqlite3BranchGetMaxPage(
       BRANCHTRACE("sqlite3BranchGetMaxPage - EMPTY DB");
       break;
     default:
-      goto loc_exit;
+      goto loc_failed;
   }
 
   rc = SQLITE_OK;
@@ -62582,6 +62726,10 @@ loc_exit:
 
   BRANCHTRACE("sqlite3BranchGetMaxPage returning max_page=%d", branch->max_page);
   return rc;
+
+loc_failed:
+  rc = lmdb_error(rc);
+  goto loc_exit;
 
 }
 
@@ -62604,23 +62752,28 @@ SQLITE_PRIVATE int sqlite3BranchGetCommitMaxPage(
 
   if( !lmdb || !branch || !pMaxPgno ) goto loc_exit;
 
-  if( mdb_cursor_open(lmdb->txn, branch->maxpg_db, &cursor) != MDB_SUCCESS ) goto loc_exit;
+  rc = mdb_cursor_open(lmdb->txn, branch->maxpg_db, &cursor);
+  if( rc!=MDB_SUCCESS ) goto loc_failed;
 
   /* set the key */
   key.mv_data = &commit_id;
   key.mv_size = sizeof(commit_id);
 
   /* search for the specific key */
-  switch( mdb_cursor_get(cursor, &key, &value, MDB_SET_KEY) ){
+  switch( (rc=mdb_cursor_get(cursor, &key, &value, MDB_SET_KEY)) ){
     case MDB_SUCCESS:
       goto loc_found;
     case MDB_NOTFOUND:
       /* check the previous key */
-      switch( mdb_cursor_get(cursor, &key, &value, MDB_PREV) ){
+      switch( (rc=mdb_cursor_get(cursor, &key, &value, MDB_PREV)) ){
         case MDB_SUCCESS:  goto loc_found;
         case MDB_NOTFOUND: goto loc_notfound;
       }
   }
+
+loc_failed:
+
+  rc = lmdb_error(rc);
 
 loc_exit:
 
@@ -62630,10 +62783,10 @@ loc_exit:
 loc_found:
 
   /* check the key size */
-  if( key.mv_size != sizeof(u32) ) goto loc_exit;
+  if( key.mv_size != sizeof(u32) ){ rc = SQLITE_CORRUPT; goto loc_exit; }
 
   /* check the value size */
-  if( value.mv_size != sizeof(u32) ) goto loc_exit;
+  if( value.mv_size != sizeof(u32) ){ rc = SQLITE_CORRUPT; goto loc_exit; }
 
   /* read the value */
   *pMaxPgno = *(u32*)value.mv_data;
@@ -62684,21 +62837,22 @@ SQLITE_PRIVATE int sqlite3BranchFindPage(
   /* if the pages db is not open, open it now */
   if( branch->pages_db == 0 ){
     rc = sqlite3BranchOpen(lmdb, branch->id, 0);
+    if( rc==SQLITE_READONLY ) rc = SQLITE_NOTFOUND;
     if( rc ) return rc;
-    rc = SQLITE_ERROR;  /* reset to the default value */
   }
 
-  if( mdb_cursor_open(lmdb->txn, branch->pages_db, &cursor) != MDB_SUCCESS ) goto loc_exit;
+  rc = mdb_cursor_open(lmdb->txn, branch->pages_db, &cursor);
+  if( rc!=MDB_SUCCESS ) goto loc_failed;
 
   /* set the key */
   branch_set_page_key(&key, buf, pgno, max_commit);
 
-  switch( mdb_cursor_get(cursor, &key, &value, MDB_SET_KEY) ){  // MDB_SET_RANGE would point to the next if the current was not found, and would return True
+  switch( (rc=mdb_cursor_get(cursor, &key, &value, MDB_SET_KEY)) ){  // MDB_SET_RANGE would point to the next if the current was not found, and would return True
     case MDB_SUCCESS:
       goto loc_found;
     case MDB_NOTFOUND:
       /* check the previous key */
-      switch( mdb_cursor_get(cursor, &key, &value, MDB_PREV) ){
+      switch( (rc=mdb_cursor_get(cursor, &key, &value, MDB_PREV)) ){
       case MDB_SUCCESS:
         /* has this previous key the same pgno? */
         this_pgno = pgno_from_key(key);
@@ -62708,6 +62862,10 @@ SQLITE_PRIVATE int sqlite3BranchFindPage(
         goto loc_notfound;
       }
   }
+
+loc_failed:
+
+  rc = lmdb_error(rc);
 
 loc_exit:
 
@@ -62719,7 +62877,10 @@ loc_found:
   BRANCHTRACE("sqlite3BranchFindPage FOUND - from commit %u", commit_from_key(key));
 
   /* check the value size */
-  if( value.mv_size != lmdb->pageSize-LMDB_PAGE_RESERVED_SPACE ) goto loc_exit;
+  if( value.mv_size != lmdb->pageSize-LMDB_PAGE_RESERVED_SPACE ){
+    rc = SQLITE_CORRUPT;
+    goto loc_exit;
+  }
 
   /* return the pointer to the data */
   *ppData = value.mv_data;
@@ -62871,7 +63032,8 @@ SQLITE_PRIVATE int sqlite3BranchWritePages(
     value.mv_data = p->pData;
 
     /* store the page */
-    if( mdb_put(lmdb->txn, branch->pages_db, &key, &value, 0) != MDB_SUCCESS ) return SQLITE_ERROR;
+    rc = mdb_put(lmdb->txn, branch->pages_db, &key, &value, 0);
+    if( rc!=MDB_SUCCESS ) return lmdb_error(rc);
 
     /* update the mxPage */
     if( p->pgno > branch->txn_max_page ) branch->txn_max_page = p->pgno;
@@ -62891,12 +63053,12 @@ SQLITE_PRIVATE int sqlite3BranchWritePages(
     if( branch->txn_max_page > branch->max_page || nTruncate < branch->max_page ){
       /* save the number of pages on this commit */
       rc = mdb_put_u32_u32(lmdb->txn, branch->maxpg_db, current_commit, max_page);
-      if( rc ) return rc;
+      if( rc ) return lmdb_error(rc);
     }
 
     /* update the last_commit for this branch */
     rc = put_branch_u32(lmdb, branch->id, "last_commit", current_commit);
-    if( rc ) return rc;
+    if( rc ) return lmdb_error(rc);
 
     /* commit the transaction */
     if( (rc=sqlite3BranchCommitTransaction(lmdb,1))!=SQLITE_OK ) return rc;
@@ -63017,15 +63179,16 @@ SQLITE_PRIVATE char * pragma_get_current_branch(sqlite3 *db, int iDb, Parse *pPa
   return sqlite3_strdup(pname);
 }
 
-SQLITE_PRIVATE int pragma_new_branch(sqlite3 *db, int iDb, char *zBranchName, char *zSourceBranch, u32 iSourceCommit){
+SQLITE_PRIVATE int pragma_new_branch(sqlite3 *db, int iDb, char *zBranchName, char *zSourceBranch, char *zSourceCommit){
   Btree *pBtree = getBtreeFromiDb(db, iDb);
   Pager *pPager = getPagerFromBtree(pBtree);
   lmdb *lmdb;
+  u32 iSourceCommit;
   int source_branch_id, i, rc;
   branch_info *source_branch;
   branch_info *new_branch=0;
 
-  BRANCHTRACE("new branch [%s] starting at [%s] commit %d", zBranchName, zSourceBranch, iSourceCommit);
+  BRANCHTRACE("new branch [%s] starting at [%s] commit [%s]", zBranchName, zSourceBranch, zSourceCommit);
 
   if( !pPager || !pPager->lmdb ) return SQLITE_ERROR;
   lmdb = pPager->lmdb;
@@ -63046,8 +63209,15 @@ SQLITE_PRIVATE int pragma_new_branch(sqlite3 *db, int iDb, char *zBranchName, ch
   if( source_branch_id <= 0 ) return SQLITE_NOTFOUND;
   source_branch = &lmdb->branches[source_branch_id];
 
+  /* parse the source commit */
+  if( zSourceCommit ){
+    iSourceCommit = sqlite3AtoU32(zSourceCommit);
+  } else {
+    iSourceCommit = source_branch->last_commit;
+  }
+
   /* check if the source commit is valid */
-  if( iSourceCommit == 0 || (iSourceCommit > 0 && iSourceCommit > source_branch->last_commit) ){
+  if( iSourceCommit == 0 || iSourceCommit > source_branch->last_commit ){
     return SQLITE_NOTFOUND;
   }
 
@@ -63175,12 +63345,13 @@ SQLITE_PRIVATE int branch_truncate_dbs(lmdb *lmdb, branch_info *branch, u32 comm
 
   /* delete all the pages from posterior commits */
 
-  if( mdb_cursor_open(lmdb->txn, branch->pages_db, &cursor) != MDB_SUCCESS ) goto loc_exit;
+  rc = mdb_cursor_open(lmdb->txn, branch->pages_db, &cursor);
+  if( rc!=MDB_SUCCESS ) goto loc_failed;
 
-  switch( mdb_cursor_get(cursor, &key, &value, MDB_FIRST) ){
+  switch( (rc=mdb_cursor_get(cursor, &key, &value, MDB_FIRST)) ){
     case MDB_SUCCESS:   break;
     case MDB_NOTFOUND:  goto loc_next;
-    default:            goto loc_exit;
+    default:            goto loc_failed;
   }
 
   do {
@@ -63188,11 +63359,11 @@ SQLITE_PRIVATE int branch_truncate_dbs(lmdb *lmdb, branch_info *branch, u32 comm
     if( key.mv_size != PAGE_DB_KEY_SIZE ){ rc = SQLITE_CORRUPT; goto loc_exit; }
     /* check the key */
     if( commit_from_key(key) > commit_id ){
-      if( mdb_cursor_del(cursor,0) != MDB_SUCCESS ) goto loc_exit;
+      if( (rc=mdb_cursor_del(cursor,0)) != MDB_SUCCESS ) goto loc_failed;
     }
   } while ( (rc2=mdb_cursor_get(cursor, &key, &value, MDB_NEXT)) == MDB_SUCCESS );
 
-  if( rc2!=MDB_NOTFOUND ) goto loc_exit;
+  if( rc2!=MDB_NOTFOUND ){ rc = rc2; goto loc_failed; }
 
 loc_next:
 
@@ -63201,7 +63372,8 @@ loc_next:
 
   /* delete the max-page info from posterior commits */
 
-  if( mdb_cursor_open(lmdb->txn, branch->maxpg_db, &cursor) != MDB_SUCCESS ) goto loc_exit;
+  rc = mdb_cursor_open(lmdb->txn, branch->maxpg_db, &cursor);
+  if( rc!=MDB_SUCCESS ) goto loc_failed;
 
   /* move to the last key */
   while( (rc2=mdb_cursor_get(cursor, &key, &value, MDB_LAST)) == MDB_SUCCESS ){
@@ -63209,7 +63381,7 @@ loc_next:
     if( key.mv_size != sizeof(commit_id) ){ rc = SQLITE_CORRUPT; goto loc_exit; }
     /* check the key */
     if( *(u32*)key.mv_data > commit_id ){
-      if( mdb_cursor_del(cursor,0) != MDB_SUCCESS ) goto loc_exit;
+      if( (rc=mdb_cursor_del(cursor,0)) != MDB_SUCCESS ) goto loc_failed;
     } else {
       break;
     }
@@ -63217,12 +63389,20 @@ loc_next:
 
   if( rc2==MDB_SUCCESS || rc2==MDB_NOTFOUND ){
     rc = SQLITE_OK;
+  } else {
+    rc = rc2;
+    goto loc_failed;
   }
 
 loc_exit:
 
   if( cursor ) mdb_cursor_close(cursor);
   return rc;
+
+loc_failed:
+
+  rc = lmdb_error(rc);
+  goto loc_exit;
 
   // test: check if this fn deleted the correct items (and left the others)
   // test: commit ids > max_int32. it must accept up to u32
@@ -63283,8 +63463,8 @@ SQLITE_PRIVATE int pragma_delete_branch(sqlite3 *db, int iDb, char *name){
     branch->max_page = 0;
   } else {
     /* delete all the commits */
-    if( (rc=mdb_drop(lmdb->txn,branch->pages_db,1))!=MDB_SUCCESS ) goto loc_failed;
-    if( (rc=mdb_drop(lmdb->txn,branch->maxpg_db,1))!=MDB_SUCCESS ) goto loc_failed;
+    if( (rc=mdb_drop(lmdb->txn,branch->pages_db,1))!=MDB_SUCCESS ) goto loc_lmdb_failed;
+    if( (rc=mdb_drop(lmdb->txn,branch->maxpg_db,1))!=MDB_SUCCESS ) goto loc_lmdb_failed;
     /* delete this entire branch */
     branch->id = 0;
   }
@@ -63297,6 +63477,10 @@ SQLITE_PRIVATE int pragma_delete_branch(sqlite3 *db, int iDb, char *name){
 
   rc = sqlite3BranchCommitTransaction(lmdb, 0);
   return rc;
+
+loc_lmdb_failed:
+
+  rc = lmdb_error(rc);
 
 loc_failed:
 
@@ -63422,7 +63606,7 @@ SQLITE_PRIVATE int pragma_rename_branch(sqlite3 *db, int iDb, char *zOldName, ch
   /* save the new name to the database */
   if( (rc=put_branch_str(lmdb, id, "name", zNewName)) != MDB_SUCCESS ){
      sqlite3BranchEndWriteTransaction(lmdb, 0);
-     return SQLITE_ERROR;
+     return lmdb_error(rc);
   }
 
   rc = sqlite3BranchCommitTransaction(lmdb, 0);
@@ -105611,7 +105795,12 @@ static void attachFunc(
     ** or may not be initialized.
     */
     flags = db->openFlags;
-    rc = sqlite3ParseUri(db->pVfs->zName, zFile, &flags, &pVfs, &zPath, &zErr);
+    if( strcmp(db->pVfs->zName,"null")==0 ){
+      pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
+    } else {
+      pVfs = db->pVfs;
+    }
+    rc = sqlite3ParseUri(pVfs->zName, zFile, &flags, &pVfs, &zPath, &zErr);
     if( rc!=SQLITE_OK ){
       if( rc==SQLITE_NOMEM ) sqlite3OomFault(db);
       sqlite3_result_error(context, zErr, -1);
@@ -110433,6 +110622,7 @@ SQLITE_PRIVATE int sqlite3OpenTempDatabase(Parse *pParse){
   if( db->aDb[1].pBt==0 && !pParse->explain ){
     int rc;
     Btree *pBt;
+    sqlite3_vfs *pVfs;
     static const int flags = 
           SQLITE_OPEN_READWRITE |
           SQLITE_OPEN_CREATE |
@@ -110440,7 +110630,12 @@ SQLITE_PRIVATE int sqlite3OpenTempDatabase(Parse *pParse){
           SQLITE_OPEN_DELETEONCLOSE |
           SQLITE_OPEN_TEMP_DB;
 
-    rc = sqlite3BtreeOpen(db->pVfs, 0, db, &pBt, 0, flags);
+    if( strcmp(db->pVfs->zName,"null")==0 ){
+      pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
+    } else {
+      pVfs = db->pVfs;
+    }
+    rc = sqlite3BtreeOpen(pVfs, 0, db, &pBt, 0, flags);
     if( rc!=SQLITE_OK ){
       sqlite3ErrorMsg(pParse, "unable to open a temporary database "
         "file for storing temporary tables");
@@ -122590,14 +122785,10 @@ SQLITE_PRIVATE void sqlite3Pragma(
   case PragTyp_NEW_BRANCH: {
     if( zRight ){
       char *zName, *zSource, *zCommit;
-      u32 iCommit=0;
       zName = zRight;
       zSource = stripstri(zName, " at ");
       zCommit = stripchr(zSource, '.');
-      if( zCommit ){
-        iCommit = sqlite3AtoU32(zCommit);
-      }
-      rc = pragma_new_branch(db, iDb, zName, zSource, iCommit);
+      rc = pragma_new_branch(db, iDb, zName, zSource, zCommit);
       //rc = pragma_new_branch(pDb, zName, zSource, iCommit);
       //rc = pragma_new_branch(pDb->pBt, zName, zSource, iCommit);
       if( rc ){
