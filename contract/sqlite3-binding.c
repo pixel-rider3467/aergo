@@ -15351,6 +15351,15 @@ SQLITE_PRIVATE int sqlite3PCachePercentDirty(PCache*);
 
 #include "lmdb.h"
 
+/* global LMDB environment handle shared between connections from the same process */
+struct global_lmdb {
+  struct global_lmdb *next;
+  MDB_env *env;         /* LMDB environment handle */
+  int      refcount;    /* reference counter */
+};
+
+struct global_lmdb *global_lmdb=NULL;
+
 struct branch_info {
   int id;               /* if ==0, the branch is deleted and no more in use */
   int visible;          /* = not deleted */
@@ -15369,6 +15378,7 @@ struct branch_info {
 };
 
 struct lmdb {
+  struct global_lmdb *global;
   MDB_env *env;
   MDB_txn *txn;
   MDB_dbi main_db;             /* the main LMDB database */
@@ -49787,7 +49797,6 @@ SQLITE_PRIVATE sqlite3_file *sqlite3WalFile(Wal *pWal);
 #if DEBUGPRINT
 #define DEBUGBRANCHES
 int sqlite3PagerTrace=1;  /* True to enable tracing */
-#define sqlite3DebugPrintf printf
 #define PAGERTRACE(X)     if( sqlite3PagerTrace ){ sqlite3DebugPrintf X; }
 #else
 #define PAGERTRACE(X)
@@ -49795,7 +49804,7 @@ int sqlite3PagerTrace=1;  /* True to enable tracing */
 
 #ifdef DEBUGBRANCHES
 #define DEBUGERROR
-#define BRANCHTRACE(X, ...)   sqlite3DebugPrintf("BRANCH TRACE - " X "\n", ##__VA_ARGS__); fflush(stdout);
+#define BRANCHTRACE(X, ...)   sqlite3DebugPrintf("BRANCH TRACE - " X "\n", ##__VA_ARGS__);
 #else
 #define BRANCHTRACE(X, ...)
 #endif
@@ -61722,9 +61731,38 @@ SQLITE_PRIVATE int mdb_get_int(MDB_txn *txn, MDB_dbi dbi, char *keyname, int *pv
 /*
 ** Helper function to read unsigned int values from LMDB
 */
-SQLITE_PRIVATE int mdb_get_u32(MDB_txn *txn, MDB_dbi dbi, char *keyname, u32 *pvalue){
-  MDB_val key, value;
+SQLITE_PRIVATE int mdb_get_value_u32(MDB_txn *txn, MDB_dbi dbi, MDB_val *pkey, u32 *pvalue){
+  MDB_val value;
   int rc;
+
+  BRANCHTRACE("mdb_get_value_u32");
+
+  if( !txn || !pkey || !pvalue ) return MDB_INVALID;
+  *pvalue = 0;
+
+  /* get the value */
+  rc = mdb_get(txn, dbi, pkey, &value);
+  if( rc==MDB_SUCCESS ){
+    if( value.mv_size == sizeof(u32) ){
+      *pvalue = *(u32*)value.mv_data;
+      BRANCHTRACE("mdb_get_value_u32 value: %u", *pvalue);
+    } else {
+      rc = MDB_BAD_VALSIZE;
+    }
+  } else if( rc==MDB_NOTFOUND ){
+    BRANCHTRACE("mdb_get_value_u32 - NOT FOUND");
+  }
+
+  /* return the result */
+  return rc;
+
+}
+
+/*
+** Helper function to read unsigned int values from LMDB
+*/
+SQLITE_PRIVATE int mdb_get_u32(MDB_txn *txn, MDB_dbi dbi, char *keyname, u32 *pvalue){
+  MDB_val key;
 
   BRANCHTRACE("mdb_get_u32 key: %s", keyname);
 
@@ -61736,20 +61774,26 @@ SQLITE_PRIVATE int mdb_get_u32(MDB_txn *txn, MDB_dbi dbi, char *keyname, u32 *pv
   key.mv_size = strlen(keyname);
 
   /* get the value */
-  rc = mdb_get(txn, dbi, &key, &value);
-  if( rc==MDB_SUCCESS ){
-    if( value.mv_size == sizeof(u32) ){
-      *pvalue = *(u32*)value.mv_data;
-      BRANCHTRACE("mdb_get_u32 value: %u", *pvalue);
-    } else {
-      rc = MDB_BAD_VALSIZE;
-    }
-  } else if( rc==MDB_NOTFOUND ){
-    BRANCHTRACE("mdb_get_u32 - NOT FOUND");
-  }
+  return mdb_get_value_u32(txn, dbi, &key, pvalue);
 
-  /* return the result */
-  return rc;
+}
+
+/*
+** Helper function to read unsigned int values from LMDB
+*/
+SQLITE_PRIVATE int mdb_get_u32_u32(MDB_txn *txn, MDB_dbi dbi, u32 ikey, u32 *pvalue){
+  MDB_val key;
+
+  BRANCHTRACE("mdb_get_u32_u32 %u", ikey);
+
+  if( !txn ) return MDB_INVALID;
+
+  /* set the key */
+  key.mv_data = &ikey;
+  key.mv_size = sizeof(u32);
+
+  /* get the value */
+  return mdb_get_value_u32(txn, dbi, &key, pvalue);
 
 }
 
@@ -61849,6 +61893,8 @@ SQLITE_PRIVATE int mdb_put_u32_u32(MDB_txn *txn, MDB_dbi dbi, u32 ikey, u32 ival
 ** Initialize the use of branches on the pager (open the LMDB environment)
 */
 SQLITE_PRIVATE int sqlite3BranchInit(Pager *pPager){
+  sqlite3_mutex *mutex;
+  struct global_lmdb *g_lmdb;
   lmdb *lmdb;
   int rc;
 
@@ -61864,11 +61910,42 @@ SQLITE_PRIVATE int sqlite3BranchInit(Pager *pPager){
 
   BRANCHTRACE("sqlite3BranchInit - lmdb struct allocated");
 
-  /* create and open the LMDB environment */
-  if( (rc=mdb_env_create(&lmdb->env)) != MDB_SUCCESS ) goto loc_failed;
-  if( (rc=mdb_env_set_maxdbs(lmdb->env,1024)) != MDB_SUCCESS ) goto loc_failed;
-  if( (rc=mdb_env_set_mapsize(lmdb->env,pPager->max_db_size)) != MDB_SUCCESS ) goto loc_failed;
-  if( (rc=mdb_env_open(lmdb->env,pPager->zFilename,MDB_NOSUBDIR|MDB_NOTLS,0664)) != MDB_SUCCESS ) goto loc_failed;
+  /* use a mutex to access the global list of open LMDB environments */
+  mutex = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP3);
+  sqlite3_mutex_enter(mutex);
+
+  /* search for an already open environment for this db */
+  for( g_lmdb = global_lmdb; g_lmdb; g_lmdb = g_lmdb->next ){
+    const char *dbpath;
+    if( mdb_env_get_path(g_lmdb->env,&dbpath)==MDB_SUCCESS ){
+      if( strcmp(pPager->zFilename,dbpath)==0 ) break;  //! filenames on Windows are case insensitive!!
+    }
+  }
+  /* if no environment was found for the given db path */
+  if( !g_lmdb ){
+    /* allocate a new list member */
+    g_lmdb = sqlite3_malloc(sizeof(struct global_lmdb));
+    if( !g_lmdb ){
+      sqlite3_free(lmdb);
+      rc = SQLITE_NOMEM;
+      goto loc_exit;
+    }
+    /* zero the fields */
+    g_lmdb->env = NULL;
+    g_lmdb->refcount = 0;
+  }
+
+  /* found? */
+  if( g_lmdb->env ){
+    /* use the already open environment */
+    lmdb->env = g_lmdb->env;
+  } else {
+    /* create and open a new LMDB environment */
+    if( (rc=mdb_env_create(&lmdb->env)) != MDB_SUCCESS ) goto loc_failed;
+    if( (rc=mdb_env_set_maxdbs(lmdb->env,1024)) != MDB_SUCCESS ) goto loc_failed;
+    if( (rc=mdb_env_set_mapsize(lmdb->env,pPager->max_db_size)) != MDB_SUCCESS ) goto loc_failed;
+    if( (rc=mdb_env_open(lmdb->env,pPager->zFilename,MDB_NOSUBDIR|MDB_NOTLS,0664)) != MDB_SUCCESS ) goto loc_failed;
+  }
 
   /* open the main database */
   if( (rc=mdb_txn_begin(lmdb->env, NULL, 0, &lmdb->txn)) != MDB_SUCCESS ) goto loc_failed;
@@ -61882,16 +61959,41 @@ SQLITE_PRIVATE int sqlite3BranchInit(Pager *pPager){
   /* save the new struct */
   pPager->lmdb = lmdb;
 
-  return SQLITE_OK;
+  /* if a new LMDB environment was created */
+  if( !g_lmdb->env ){
+    /* save the new environment */
+    g_lmdb->env = lmdb->env;
+    g_lmdb->refcount = 1;
+    /* add it to the linked list */
+    g_lmdb->next = global_lmdb;
+    global_lmdb = g_lmdb;
+  } else {
+    /* increment the reference counter */
+    g_lmdb->refcount++;
+  }
+
+  /* save the pointer to the global struct */
+  lmdb->global = g_lmdb;
+
+  rc = SQLITE_OK;
+
+loc_exit:
+
+  sqlite3_mutex_leave(mutex);
+  return rc;
 
 loc_failed:
 
   BRANCHTRACE("sqlite3BranchInit - failed");
   if( lmdb ){
-    if( lmdb->env ) mdb_env_close(lmdb->env);
+    if( lmdb->env && !g_lmdb->env ){
+      mdb_env_close(lmdb->env);
+    }
     sqlite3_free(lmdb);
   }
-  return lmdb_error(rc);
+  if( g_lmdb && !g_lmdb->env ) sqlite3_free(g_lmdb);
+  rc = lmdb_error(rc);
+  goto loc_exit;
 
 }
 
@@ -62335,6 +62437,81 @@ loc_failed:
 
 }
 
+#ifdef UNUSED_FUNCTION
+/*
+** Close the open dbs
+*/
+SQLITE_PRIVATE void sqlite3BranchCloseDbs(lmdb *lmdb){
+  int i;
+  if( !lmdb->branches ) return;
+  for( i=1; i <= lmdb->num_branches; i++ ){
+    branch_info *branch = &lmdb->branches[i];
+    if( branch->pages_db ){
+      mdb_dbi_close(lmdb->env, branch->pages_db);
+      branch->pages_db = 0;
+    }
+    if( branch->maxpg_db ){
+      mdb_dbi_close(lmdb->env, branch->maxpg_db);
+      branch->maxpg_db = 0;
+    }
+    branch->temp_db_handle = 0;
+  }
+}
+#endif
+
+/*
+** Unload the branch array
+*/
+SQLITE_PRIVATE void unload_branch_array(lmdb * lmdb){
+  if( lmdb ){
+    //sqlite3BranchCloseDbs(lmdb);
+    sqlite3_free(lmdb->branches);
+    lmdb->branches = NULL;
+    lmdb->num_branches = 0;
+    lmdb->current_branch = NULL;
+  }
+}
+
+#ifdef UNUSED_FUNCTION
+/*
+** Release the global LMDB environment list
+*/
+SQLITE_PRIVATE void check_release_global_lmdb(){
+  struct global_lmdb *g_lmdb, *next;
+
+  for( g_lmdb = global_lmdb; g_lmdb; g_lmdb = g_lmdb->next ){
+    if( g_lmdb->env ) return;
+  }
+
+  for( g_lmdb = global_lmdb; g_lmdb; g_lmdb = next ){
+    next = g_lmdb->next;
+    sqlite3_free(g_lmdb);
+  }
+
+  global_lmdb = NULL;
+
+}
+#endif
+/*
+** Release the unused items at the global LMDB environment list
+*/
+SQLITE_PRIVATE void release_unused_global_lmdb(){
+  struct global_lmdb *g_lmdb, *next, *prev=NULL;
+
+  for( g_lmdb = global_lmdb; g_lmdb; g_lmdb = next ){
+    next = g_lmdb->next;
+    if( g_lmdb->env==NULL ){
+      BRANCHTRACE("releasing global lmdb list item");
+      sqlite3_free(g_lmdb);
+      if( prev ) prev->next = next;
+      else global_lmdb = next;
+    } else {
+      prev = g_lmdb;
+    }
+  }
+
+}
+
 /*
 ** Close the branch environment
 */
@@ -62346,7 +62523,28 @@ SQLITE_PRIVATE void sqlite3BranchClose(Pager *pPager){
   lmdb = pPager->lmdb;
   if( !lmdb ) return;
 
-  if( lmdb->env ) mdb_env_close(lmdb->env);
+  if( lmdb->txn ){
+    mdb_txn_abort(lmdb->txn);
+  }
+  //sqlite3BranchCloseDbs(lmdb);  -- do not close the dbs because they can be shared between connections
+
+  if( lmdb->global ){
+    /* use a mutex to access the global list of open LMDB environments */
+    sqlite3_mutex *mutex = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_APP3);
+    sqlite3_mutex_enter(mutex);
+    /* decrement the reference counter */
+    lmdb->global->refcount--;
+    BRANCHTRACE("decremented lmdb->global->refcount to %d", lmdb->global->refcount);
+    if( lmdb->global->refcount==0 ){
+      /* close the LMDB environment */
+      if( lmdb->global->env ) mdb_env_close(lmdb->global->env);
+      lmdb->global->env = NULL;
+      /* release the list item */
+      release_unused_global_lmdb();
+    }
+    sqlite3_mutex_leave(mutex);
+  }
+
   if( lmdb->branches ) sqlite3_free(lmdb->branches);
   sqlite3_free(lmdb);
 
@@ -63298,10 +63496,7 @@ loc_exit:
 
   if( rc ){
     /* unallocate the array here in the case of error. it should be reallocated later */
-    sqlite3_free(lmdb->branches);
-    lmdb->branches = 0;
-    lmdb->num_branches = 0;
-    lmdb->current_branch = 0;
+    unload_branch_array(lmdb);
   }
 
   return rc;
@@ -63409,16 +63604,88 @@ loc_failed:
 
 }
 
+SQLITE_PRIVATE int update_branch_source(lmdb *lmdb, int from_id, int to_id){
+  int rc, i;
+
+  /* update the source branch of child branches */
+  for( i=1; i <= lmdb->num_branches; i++ ){
+    if( lmdb->branches[i].id > 0 &&
+        lmdb->branches[i].source_branch == from_id ){
+      /* update the database */
+      rc = put_branch_int(lmdb, i, "source_branch", to_id);
+      if( rc!=MDB_SUCCESS ) return lmdb_error(rc);
+      /* update the array */
+      lmdb->branches[i].source_branch = to_id;
+    }
+  }
+
+  return SQLITE_OK;
+
+}
+
+SQLITE_PRIVATE int delete_branch(lmdb *lmdb, branch_info *branch){
+  u32 max_fixed_commit;
+  int rc, id;
+
+  if( !lmdb || !branch ) return SQLITE_INTERNAL;
+
+  BRANCHTRACE("delete branch [%s]", branch->name);
+
+  id = branch->id;
+  if( id==0 ) return SQLITE_OK;
+
+  /* it is not possible to delete the current branch */
+  if( branch == lmdb->current_branch ) return SQLITE_PERM;
+
+  if( branch->pages_db==0 ){
+    /* open the branch dbs and retrieve the max pgno up to this commit */
+    rc = sqlite3BranchOpen(lmdb, branch->id, 0);
+    if( rc ) return rc;
+  }
+
+  /* get the last fixed commit that cannot be deleted */
+  max_fixed_commit = get_max_fixed_commit(lmdb, branch->id);
+
+  /* can we delete all the commits? */
+  if( max_fixed_commit > 0 ){
+    /* delete the last commits down to the last one in use */
+    rc = branch_truncate_dbs(lmdb, branch, max_fixed_commit);
+    if( rc ) return rc;
+    /* update the last commit on this branch */
+    branch->last_commit = max_fixed_commit;
+    /* force to reload the max number of pages */
+    branch->max_page = 0;
+  } else {
+    /* delete all the commits */
+    if( (rc=mdb_drop(lmdb->txn,branch->pages_db,1))!=MDB_SUCCESS ) goto loc_failed;
+    if( (rc=mdb_drop(lmdb->txn,branch->maxpg_db,1))!=MDB_SUCCESS ) goto loc_failed;
+    /* delete this entire branch */
+    branch->id = 0;
+  }
+
+  /* mark this branch as not visible */
+  branch->visible = 0;
+
+  rc = save_branch(lmdb, id);
+
+loc_exit:
+  return rc;
+
+loc_failed:
+  rc = lmdb_error(rc);
+  goto loc_exit;
+
+}
+
 SQLITE_PRIVATE int pragma_delete_branch(sqlite3 *db, int iDb, char *name){
 #ifndef SQLITE_OMIT_DELETE_BRANCH
   Btree *pBtree = getBtreeFromiDb(db, iDb);
   Pager *pPager = getPagerFromBtree(pBtree);
   lmdb *lmdb;
   branch_info *branch;
-  u32 max_fixed_commit;
   int id, rc;
 
-  BRANCHTRACE("delete branch [%s]", name);
+  BRANCHTRACE("pragma delete branch [%s]", name);
 
   if( !pPager || !pPager->lmdb ) return SQLITE_ERROR;
   lmdb = pPager->lmdb;
@@ -63443,44 +63710,11 @@ SQLITE_PRIVATE int pragma_delete_branch(sqlite3 *db, int iDb, char *name){
   rc = sqlite3BranchBeginWriteTransaction(lmdb);
   if( rc ) return rc;
 
-  if( branch->pages_db==0 ){
-    /* open the branch dbs and retrieve the max pgno up to this commit */
-    rc = sqlite3BranchOpen(lmdb, id, 0);
-    if( rc ) goto loc_failed;
-  }
-
-  /* get the last fixed commit that cannot be deleted */
-  max_fixed_commit = get_max_fixed_commit(lmdb, id);
-
-  /* can we delete all the commits? */
-  if( max_fixed_commit > 0 ){
-    /* delete the last commits down to the last one in use */
-    rc = branch_truncate_dbs(lmdb, branch, max_fixed_commit);
-    if( rc ) goto loc_failed;
-    /* update the last commit on this branch */
-    branch->last_commit = max_fixed_commit;
-    /* force to reload the max number of pages */
-    branch->max_page = 0;
-  } else {
-    /* delete all the commits */
-    if( (rc=mdb_drop(lmdb->txn,branch->pages_db,1))!=MDB_SUCCESS ) goto loc_lmdb_failed;
-    if( (rc=mdb_drop(lmdb->txn,branch->maxpg_db,1))!=MDB_SUCCESS ) goto loc_lmdb_failed;
-    /* delete this entire branch */
-    branch->id = 0;
-  }
-
-  /* mark this branch as not visible */
-  branch->visible = 0;
-
-  rc = save_branch(lmdb, id);
+  rc = delete_branch(lmdb, branch);
   if( rc ) goto loc_failed;
 
   rc = sqlite3BranchCommitTransaction(lmdb, 0);
   return rc;
-
-loc_lmdb_failed:
-
-  rc = lmdb_error(rc);
 
 loc_failed:
 
@@ -63605,8 +63839,8 @@ SQLITE_PRIVATE int pragma_rename_branch(sqlite3 *db, int iDb, char *zOldName, ch
 
   /* save the new name to the database */
   if( (rc=put_branch_str(lmdb, id, "name", zNewName)) != MDB_SUCCESS ){
-     sqlite3BranchEndWriteTransaction(lmdb, 0);
-     return lmdb_error(rc);
+    sqlite3BranchEndWriteTransaction(lmdb, 0);
+    return SQLITE_ERROR;
   }
 
   rc = sqlite3BranchCommitTransaction(lmdb, 0);
@@ -63631,6 +63865,263 @@ SQLITE_PRIVATE char * pragma_branch_diff(sqlite3 *db, int iDb, char *point1, cha
 
   return sqlite3_strdup("OK");
 
+
+}
+
+/*
+** Merges forward commits from a single direct child branch into the parent branch
+*/
+SQLITE_PRIVATE int forward_merge_one_branch(lmdb *lmdb, branch_info *parent, branch_info *child, u32 num_commits){
+  MDB_cursor *cursor=0;
+  MDB_val key, value;
+  u32 start_commit, end_commit, commit;
+  int rc, cmd, i;
+
+  BRANCHTRACE("forward_merge_one_branch parent=%s child=%s num_commits=%u", parent->name, child->name, num_commits);
+
+  /* if the pages db is not open, open it now */
+  if( parent->pages_db == 0 ){
+    rc = sqlite3BranchOpen(lmdb, parent->id, 0);
+    if( rc ) goto loc_failed;
+  }
+  if( child->pages_db == 0 ){
+    rc = sqlite3BranchOpen(lmdb, child->id, 0);
+    if( rc ) goto loc_failed;
+  }
+
+  /* move the db pages from the child branch to the parent branch */
+
+  start_commit = child->source_commit + 1;
+  end_commit = start_commit + num_commits - 1;
+
+  parent->txn_max_page = parent->max_page;
+
+  /* scan the db searching for pages belonging to these commits */
+
+  if( mdb_cursor_open(lmdb->txn, child->pages_db, &cursor) != MDB_SUCCESS ) goto loc_failed;
+
+  cmd = MDB_FIRST;
+  while( (rc=mdb_cursor_get(cursor,&key,&value,cmd))==MDB_SUCCESS ){
+    cmd = MDB_NEXT;
+    /* get the commit id */
+    commit = commit_from_key(key);
+    /* should this commit be moved? */
+    if( commit >= start_commit && commit <= end_commit ){
+      Pgno pgno = pgno_from_key(key);
+      BRANCHTRACE("moving page %u from commit %u", pgno, commit);
+      /* check the value size */
+      if( value.mv_size != lmdb->pageSize-LMDB_PAGE_RESERVED_SPACE ) goto loc_failed;
+      /* copy the page to the parent branch */
+      if( mdb_put(lmdb->txn, parent->pages_db, &key, &value, 0) != MDB_SUCCESS ) goto loc_failed;
+      /* delete the page from the child branch */
+      if( mdb_del(lmdb->txn, child->pages_db, &key, NULL) != MDB_SUCCESS ) goto loc_failed;
+      /* update the parent max_page */
+      if( pgno > parent->txn_max_page ) parent->txn_max_page = pgno;
+    }
+  }
+
+  if( rc!=MDB_NOTFOUND ) goto loc_failed;
+
+  mdb_cursor_close(cursor);
+
+  /* copy data from the child->maxpg_db to the parent one */
+  for( commit = start_commit; commit <= end_commit; commit++ ){
+    u32 max_page;
+    /* get the number of pages on this commit, if set */
+    rc = mdb_get_u32_u32(lmdb->txn, child->maxpg_db, commit, &max_page);
+    if( rc==MDB_SUCCESS ){
+      /* save it on the parent maxpg db */
+      rc = mdb_put_u32_u32(lmdb->txn, parent->maxpg_db, commit, max_page);
+      if( rc ) goto loc_failed;
+    } else if( rc!=MDB_NOTFOUND ) goto loc_failed;
+  }
+
+  /* save the new values to the database */
+  rc = put_branch_u32(lmdb, parent->id, "last_commit", parent->last_commit + num_commits);
+  if( rc!=MDB_SUCCESS ) goto loc_failed;
+  rc = put_branch_u32(lmdb, child->id, "source_commit", child->source_commit + num_commits);
+  if( rc!=MDB_SUCCESS ) goto loc_failed;
+
+  /* update the values on the branch array */
+  parent->last_commit += num_commits;
+  child->source_commit += num_commits;
+  parent->max_page = parent->txn_max_page;
+
+  /* update the source branch of branches that start at the moved commits */
+  for( i=1; i <= lmdb->num_branches; i++ ){
+    if( lmdb->branches[i].id > 0 &&
+        lmdb->branches[i].source_branch == child->id &&
+        lmdb->branches[i].source_commit >= start_commit &&
+        lmdb->branches[i].source_commit <= end_commit )
+    {
+      /* update the database */
+      rc = put_branch_int(lmdb, i, "source_branch", parent->id);
+      if( rc!=MDB_SUCCESS ) goto loc_failed;
+      /* update the array */
+      lmdb->branches[i].source_branch = parent->id;
+    }
+  }
+
+  return SQLITE_OK;
+
+loc_failed:
+
+  if( cursor ) mdb_cursor_close(cursor);
+  return SQLITE_ERROR;
+
+}
+
+/*
+** This function can be called recursively until it finds the direct child of the parent branch
+** Updates the number of remaining commits to merge
+*/
+SQLITE_PRIVATE int forward_merge_sub_branch(lmdb *lmdb, branch_info *parent, branch_info *child, u32 last_commit, u32 *p_remaining_commits){
+  int rc;
+
+  /* if this is not a direct child of the parent branch */
+  if( child->source_branch != parent->id ){
+    /* makes a recursive call */
+    rc = forward_merge_sub_branch(lmdb, parent, &lmdb->branches[child->source_branch], child->source_commit, p_remaining_commits);
+    if( rc ) return rc;
+  }
+
+  /* if now it is a direct child of the parent branch */
+  if( child->source_branch == parent->id && *p_remaining_commits > 0 ){
+    u32 num_commits;
+    /* the child branch must start at the end of the parent branch */
+    if( child->source_commit != parent->last_commit ) return SQLITE_MISUSE;
+    /* check how many commits to merge now */
+    /* we cannot use child->last_commit here because the branch can extend to another side */
+    num_commits = last_commit - parent->last_commit;
+    if( num_commits > 0 ){
+      if( num_commits > *p_remaining_commits ) num_commits = *p_remaining_commits;
+      rc = forward_merge_one_branch(lmdb, parent, child, num_commits);
+      if( rc ) return rc;
+      *p_remaining_commits -= num_commits;
+    }
+    /* on forward merge we can delete internal branches when:
+    ** - the branch is empty
+    ** - there are remaining commits to merge
+    **   in another words: when we are crossing over the branch
+    */
+    if( child->last_commit == child->source_commit && *p_remaining_commits > 0 ){
+      /* make the child branches point to the parent */
+      rc = update_branch_source(lmdb, child->id, parent->id);
+      if( rc ) return rc;
+      /* delete this branch */
+      rc = delete_branch(lmdb, child);
+      if( rc ) return rc;
+    }
+  }
+
+  return SQLITE_OK;
+
+}
+
+/*
+** Deals with the transactions on the forward merge
+*/
+SQLITE_PRIVATE int branch_forward_merge(lmdb *lmdb, branch_info *parent, branch_info *child, u32 num_commits){
+  int rc;
+
+  /* start a write transaction */
+  rc = sqlite3BranchBeginWriteTransaction(lmdb);
+  if( rc ) return rc;  /* it can fail if the database was modified */
+
+  rc = forward_merge_sub_branch(lmdb, parent, child, child->last_commit, &num_commits);
+  if( rc ) goto loc_failed;
+
+  /* commit the transaction */
+  rc = sqlite3BranchCommitTransaction(lmdb, 0);
+  if( rc ) goto loc_failed;
+
+  return SQLITE_OK;
+
+loc_failed:
+  unload_branch_array(lmdb);
+  sqlite3BranchEndWriteTransaction(lmdb, 0);
+  return rc;
+
+}
+
+/*
+** Called by the pragma branch_merge --forward command
+*/
+SQLITE_PRIVATE int pragma_branch_forward_merge(sqlite3 *db, int iDb, char *zparent, char *zchild, char *znum_commits){
+  Btree *pBtree = getBtreeFromiDb(db, iDb);
+  Pager *pPager = getPagerFromBtree(pBtree);
+  lmdb *lmdb;
+  branch_info *parent, *child;
+  int id_parent, id_child, rc;
+  u32 to_commit=0, num_commits=0;
+  char *zto_commit;
+
+  BRANCHTRACE("forward merge parent=%s child=%s num_commits=%s", zparent, zchild, znum_commits);
+
+  if( !pPager || !pPager->lmdb ) return SQLITE_ERROR;
+  lmdb = pPager->lmdb;
+  /* this command cannot be run inside of a transaction */
+  if( lmdb->inReadTxn || lmdb->inWriteTxn ) return SQLITE_MISUSE;
+
+  /* if the db is being accessed by many db connections */
+  if( !lmdb->singleConnection ){
+    /* check if the db was modified in another db connection */
+    if( (rc=sqlite3BranchCheckReloadDb(pPager,0))!=SQLITE_OK ) return rc;
+  }
+
+  /* get the max commit, if present */
+  zto_commit = stripchr(zchild, '.');
+
+  /* check if the parent branch is valid */
+  id_parent = sqlite3BranchFind(lmdb, zparent);
+  if( id_parent <= 0 ) return SQLITE_NOTFOUND;
+  parent = &lmdb->branches[id_parent];
+
+  /* check if the child branch is valid */
+  id_child = sqlite3BranchFind(lmdb, zchild);
+  if( id_child <= 0 ) return SQLITE_NOTFOUND;
+  child = &lmdb->branches[id_child];
+
+  //! if( current->id == id_parent && current->max_commit != 0 ) return SQLITE_MISUSE;
+
+  /* check if both branches are valid */
+  if( znum_commits ){
+    num_commits = sqlite3AtoU32(znum_commits);
+    if( num_commits==0 ) return SQLITE_MISUSE;
+  }
+  if( zto_commit ){
+    to_commit = sqlite3AtoU32(zto_commit);
+    if( to_commit==0 ) return SQLITE_MISUSE;
+  }
+
+  /* these 2 values should not be supplied at the same time */
+  if( num_commits!=0 && to_commit!=0 ){
+    return SQLITE_MISUSE;
+  }
+
+  if( num_commits==0 && to_commit==0 ){
+    to_commit = child->last_commit;
+  }
+  if( to_commit > 0 ){
+    if( to_commit <= parent->last_commit ) return SQLITE_MISUSE;
+    if( to_commit > child->last_commit ) return SQLITE_MISUSE;
+    /* get the number of commits to copy */
+    num_commits = to_commit - parent->last_commit;
+  }
+
+  rc = branch_forward_merge(lmdb, parent, child, num_commits);
+  if( rc ) return rc;
+
+  /* if the current branch is the parent we need to reset the schema and pager */
+  if( lmdb->current_branch && lmdb->current_branch->id == id_parent ){
+    rc = invalidate_loaded_sqlite_data(db, pBtree);
+    if( rc ) return rc;
+  }
+
+  return SQLITE_OK;
+
+  // test: valid and invalid parameters
+  // test: reopen the db and test - max_page
 
 }
 
@@ -119986,7 +120477,9 @@ SQLITE_PRIVATE void sqlite3AutoLoadExtensions(sqlite3 *db){
 #define PragTyp_BRANCH_INFO                   53
 #define PragTyp_BRANCH_LOG                    54
 #define PragTyp_BRANCH_DIFF                   55
-//#define PragTyp_BRANCH_TREE                 56
+#define PragTyp_BRANCH_MERGE                  56
+#define PragTyp_BRANCH_REBASE                 57
+//#define PragTyp_BRANCH_TREE                 58
 
 // PRAGMA rename_branch old_name new_name
 // PRAGMA rename_branch(old_name, new_name)
@@ -120121,6 +120614,16 @@ static const PragmaName aPragmaName[] = {
   /* iArg:      */ 0 },
  {/* zName:     */ "branch_log",
   /* ePragTyp:  */ PragTyp_BRANCH_LOG,
+  /* ePragFlg:  */ PragFlg_Result0,
+  /* ColNames:  */ 0, 0,
+  /* iArg:      */ 0 },
+ {/* zName:     */ "branch_merge",
+  /* ePragTyp:  */ PragTyp_BRANCH_MERGE,
+  /* ePragFlg:  */ PragFlg_Result0,
+  /* ColNames:  */ 0, 0,
+  /* iArg:      */ 0 },
+ {/* zName:     */ "branch_rebase",
+  /* ePragTyp:  */ PragTyp_BRANCH_REBASE,
   /* ePragFlg:  */ PragFlg_Result0,
   /* ColNames:  */ 0, 0,
   /* iArg:      */ 0 },
@@ -122890,6 +123393,30 @@ SQLITE_PRIVATE void sqlite3Pragma(
       returnSingleText(v, result);
       sqlite3_free(result);
     }
+    break;
+  }
+
+  case PragTyp_BRANCH_MERGE: {
+    if( strncmp(zRight,"--forward ",10)==0 ){
+      char *zparent, *zchild, *znum_commits;
+      zparent = stripchr(zRight, ' ');
+      zchild = stripchr(zparent, ' ');
+      znum_commits = stripchr(zchild, ' ');
+      rc = pragma_branch_forward_merge(db, iDb, zparent, zchild, znum_commits);
+      if( rc ){
+        sqlite3ErrorMsg(pParse, sqlite3ErrStr(rc));
+      } else {
+        returnSingleText(v, "OK");
+      }
+    } else {
+      // rc = pragma_branch_merge(db, iDb, commit1, commit2);
+      sqlite3ErrorMsg(pParse, "invalid command. usage: PRAGMA branch_merge --forward {parent} {child} {num_commits}");
+    }
+//    if( rc ){
+//      sqlite3ErrorMsg(pParse, sqlite3ErrStr(rc));
+//    } else {
+//      returnSingleText(v, "OK");
+//    }
     break;
   }
 
@@ -149222,6 +149749,7 @@ SQLITE_PRIVATE int sqlite3RunParser(Parse *pParse, const char *zSql, char **pzEr
     /* check the pragma command */
     if( sqlite3_stricmp(zCmd,"branch")==0 || sqlite3_stricmp(zCmd,"new_branch")==0 ||
         sqlite3_stricmp(zCmd,"rename_branch")==0 || sqlite3_stricmp(zCmd,"branch_diff")==0 || 
+        sqlite3_stricmp(zCmd,"branch_merge")==0 || sqlite3_stricmp(zCmd,"branch_rebase")==0 ||
         sqlite3_stricmp(zCmd,"branch_truncate")==0 ){
       Token tkDb, tkCmd, tkArg;
       BRANCHTRACE("processing special pragma command: %s", zCmd);
@@ -215264,9 +215792,9 @@ SQLITE_PRIVATE int getDbFromName(sqlite3 *db, const char *name) {
   if( db==NULL || db->magic!=SQLITE_MAGIC_OPEN || db->aDb==NULL ) return -1;
   if( name==NULL || name[0]=='\0' ) name = "main";
   for (i=0; i < db->nDb; i++) {
-   	if( sqlite3StrICmp(db->aDb[i].zDbSName, name)==0 ){
-   	  return i;
-   	}
+    if( sqlite3StrICmp(db->aDb[i].zDbSName, name)==0 ){
+      return i;
+    }
   }
   return -1;
 }
