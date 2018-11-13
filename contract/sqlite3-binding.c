@@ -30279,6 +30279,16 @@ SQLITE_PRIVATE u64 atou64(const char *zNum){
   return value;
 }
 
+SQLITE_PRIVATE int isnumeric(const char *str){
+  int found=0;
+  while( *str ){
+    if( *str<'0' || *str>'9' ) return 0;
+    found = 1;  /* at least 1 digit character */
+    str++;
+  }
+  return found;
+}
+
 /*
 ** If zNum represents an integer that will fit in 32-bits, then set
 ** *pValue to that integer and return true.  Otherwise return false.
@@ -61707,6 +61717,23 @@ SQLITE_PRIVATE void chunk_list_free(struct data_chunk *list){
 #endif
 
 /*
+** Trims the string, modifying it and returning
+** a pointer to its content.
+*/
+SQLITE_PRIVATE char * trimstr(char *str){
+  /* trim leading spaces */
+  while( sqlite3Isspace(*str) ) str++;
+  if( *str ){
+    /* trim trailing spaces */
+    char *end = str + strlen(str) - 1;
+    while( str < end && sqlite3Isspace(*end) ) end--;
+    /* add the null terminator */
+    end[1] = '\0';
+  }
+  return str;
+}
+
+/*
 ** Returns the position of a string inside another, using
 ** case insensitive comparison.
 */
@@ -63061,6 +63088,7 @@ SQLITE_PRIVATE int sqlite3BranchEndWriteTransaction(lmdb *lmdb, int reopen_read_
 ** Commit a write transaction.
 */
 SQLITE_PRIVATE int sqlite3BranchCommitTransaction(lmdb *lmdb, int reopen_read_txn){
+  int change_counter;
   int rc;
 
   BRANCHTRACE("sqlite3BranchCommitTransaction");
@@ -63071,7 +63099,12 @@ SQLITE_PRIVATE int sqlite3BranchCommitTransaction(lmdb *lmdb, int reopen_read_tx
   if( !lmdb->inWriteTxn ) return SQLITE_OK;
 
   /* update the global change counter */
-  rc = mdb_str_put_int(lmdb->txn, lmdb->main_db, "change_counter", lmdb->db_change_counter + 1);
+  if( lmdb->db_change_counter < 0x7FFFFFFE ){
+    change_counter = lmdb->db_change_counter + 1;
+  } else {
+    change_counter = 1;  /* restart the change counter */
+  }
+  rc = mdb_str_put_int(lmdb->txn, lmdb->main_db, "change_counter", change_counter);
   if( rc!=MDB_SUCCESS ) return lmdb_error(rc);
 
   /* commit the transaction */
@@ -63081,7 +63114,7 @@ SQLITE_PRIVATE int sqlite3BranchCommitTransaction(lmdb *lmdb, int reopen_read_tx
   if( rc!=MDB_SUCCESS ) return lmdb_error(rc);
 
   /* update the change counter in memory */
-  lmdb->db_change_counter++;
+  lmdb->db_change_counter = change_counter;
 
   /* close the dbs that must be closed */
   sqlite3BranchCommitTempHandles(lmdb);
@@ -63727,7 +63760,17 @@ SQLITE_PRIVATE int pragma_new_branch(sqlite3 *db, int iDb, char *zBranchName, ch
   if( lmdb->inReadTxn || lmdb->inWriteTxn ) return SQLITE_MISUSE;
 
   /* check if the name is valid */
+  if( !zBranchName ) return SQLITE_MISUSE;
+  zBranchName = trimstr(zBranchName);
+  switch( zBranchName[0] ){
+  case 0: case '-':
+    return SQLITE_MISUSE;
+  }
   if( strchr(zBranchName,'.') ) return SQLITE_MISUSE;
+  if( strchr(zBranchName,'(') ) return SQLITE_MISUSE;
+  if( strchr(zBranchName,')') ) return SQLITE_MISUSE;
+  if( strchr(zBranchName,'=') ) return SQLITE_MISUSE;
+  if( isnumeric(zBranchName) ) return SQLITE_MISUSE;
 
   /* if the db is being accessed by many db connections */
   if( !lmdb->singleConnection ){
@@ -63738,10 +63781,18 @@ SQLITE_PRIVATE int pragma_new_branch(sqlite3 *db, int iDb, char *zBranchName, ch
   /* check if the new branch name already exists */
   if( sqlite3BranchFind(lmdb,zBranchName) > 0 ) return SQLITE_MISUSE;
 
-  /* check if the source branch is valid */
-  source_branch_id = sqlite3BranchFind(lmdb, zSourceBranch);
-  if( source_branch_id <= 0 ) return SQLITE_NOTFOUND;
-  source_branch = &lmdb->branches[source_branch_id];
+  if( zSourceBranch ){
+    /* check if the source branch is valid */
+    source_branch_id = sqlite3BranchFind(lmdb, zSourceBranch);
+    if( source_branch_id <= 0 ) return SQLITE_NOTFOUND;
+    source_branch = &lmdb->branches[source_branch_id];
+  } else if( lmdb->current_branch ){
+    /* start at the current branch */
+    source_branch = lmdb->current_branch;
+    source_branch_id = source_branch->id;
+  } else {
+    return SQLITE_MISUSE;
+  }
 
   /* parse the source commit */
   if( zSourceCommit ){
@@ -63769,6 +63820,8 @@ SQLITE_PRIVATE int pragma_new_branch(sqlite3 *db, int iDb, char *zBranchName, ch
   for( i=1; i <= lmdb->num_branches; i++ ){
     if( lmdb->branches[i].id == 0 ){
       new_branch = &lmdb->branches[i];
+      memset(new_branch, 0, sizeof(struct branch_info));
+      new_branch->id = i;  /* mark as being used */
       break;
     }
   }
