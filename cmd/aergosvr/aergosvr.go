@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"github.com/aergoio/aergo/p2p/pmap"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -131,6 +132,7 @@ func rootRun(cmd *cobra.Command, args []string) {
 	rpcSvc := rpc.NewRPC(cfg, chainSvc)
 	syncSvc := syncer.NewSyncer(cfg, chainSvc, nil)
 	p2pSvc := p2p.NewP2P(cfg, chainSvc)
+	pmapSvc := pmap.NewMapService(cfg.P2P, p2pSvc)
 
 	var accountSvc component.IComponent
 	if cfg.Personal {
@@ -147,7 +149,7 @@ func rootRun(cmd *cobra.Command, args []string) {
 
 	// Register services to Hub. Don't need to do nil-check since Register
 	// function skips nil parameters.
-	compMng.Register(chainSvc, mpoolSvc, rpcSvc, syncSvc, p2pSvc, accountSvc, restSvc)
+	compMng.Register(chainSvc, mpoolSvc, rpcSvc, syncSvc, p2pSvc, accountSvc, restSvc, pmapSvc)
 
 	consensusSvc, err := impl.New(cfg.Consensus, compMng, chainSvc)
 	if err != nil {
