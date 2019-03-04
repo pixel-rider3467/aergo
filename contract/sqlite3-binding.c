@@ -61776,7 +61776,7 @@ SQLITE_PRIVATE char * stristr(const char *haystack, const char *needle) {
       h++;
       n++;
     }
-    if (*n == 0) return haystack;
+    if (*n == 0) return (char *)haystack;
   } while (*haystack++);
   return NULL;
 }
