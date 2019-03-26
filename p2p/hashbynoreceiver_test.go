@@ -43,7 +43,7 @@ func TestBlockHashByNoReceiver_StartGet(t *testing.T) {
 			mockPeer.EXPECT().SendMessage(mockMo).Times(1)
 
 			expire := time.Now().Add(test.ttl)
-			br := NewBlockHashByNoReceiver(mockActor, mockPeer, test.input, test.ttl)
+			br := NewBlockHashByNoReceiver(mockActor, mockPeer, 0, test.input, test.ttl)
 
 			br.StartGet()
 
@@ -59,6 +59,7 @@ func TestBlockHashByNoReceiver_ReceiveResp(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	seqNo := uint64(33)
 	blkNo := types.BlockNo(2222)
 	blkHash := dummyBlockHash
 	tests := []struct {
@@ -92,6 +93,9 @@ func TestBlockHashByNoReceiver_ReceiveResp(t *testing.T) {
 					if !((arg.Err != nil) == test.respError) {
 						t.Fatalf("Wrong error (have %v)\n", arg.Err)
 					}
+					if arg.Seq != seqNo {
+						t.Fatalf("Wrong seqNo %d, want %d)\n", arg.Seq, seqNo)
+					}
 				})
 			}
 			//mockContext.On("Respond",mock.AnythingOfType("*message.GetBlockChunksRsp"))
@@ -105,7 +109,7 @@ func TestBlockHashByNoReceiver_ReceiveResp(t *testing.T) {
 			mockMF.EXPECT().NewMsgBlockRequestOrder(gomock.Any(), gomock.Any(), gomock.Any()).Return(mockMo)
 
 			//expire := time.Now().Add(test.ttl)
-			br := NewBlockHashByNoReceiver(mockActor, mockPeer, test.input, test.ttl)
+			br := NewBlockHashByNoReceiver(mockActor, mockPeer, seqNo, test.input, test.ttl)
 			br.StartGet()
 
 			msg := &V030Message{subProtocol: subproto.GetHashByNoResponse, id: sampleMsgID}
