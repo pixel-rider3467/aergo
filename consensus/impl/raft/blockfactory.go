@@ -362,3 +362,7 @@ func (bf *BlockFactory) ConsensusInfo() *types.ConsensusInfo {
 	}
 	return bf.bpc.toConsensusInfo()
 }
+
+func (bf *BlockFactory) NeedNotify() bool {
+	return false
+}
