@@ -1,7 +1,6 @@
 datadir = "/aergo/data"
 enableprofile = false
 profileport = 6060
-enablerest = false
 
 [rpc]
 netserviceaddr = "0.0.0.0"
