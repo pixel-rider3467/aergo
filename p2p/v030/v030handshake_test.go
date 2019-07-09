@@ -93,7 +93,7 @@ func TestV030StatusHS_doForOutbound(t *testing.T) {
 		{"TRFail", dummyStatusMsg, fmt.Errorf("failed"), nil, nil, true, true},
 		{"TRNoSender", nilSenderStatusMsg, nil, nil, nil, true, true},
 		{"TWFail", dummyStatusMsg, nil, fmt.Errorf("failed"), nil, true, false},
-		{"TDiffChain", diffStatusMsg, nil, nil, nil, true, false},
+		{"TDiffChain", diffStatusMsg, nil, nil, nil, true, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -112,9 +112,9 @@ func TestV030StatusHS_doForOutbound(t *testing.T) {
 			if tt.wantGoAway {
 				mockRW.EXPECT().WriteMsg(&MsgMatcher{p2pcommon.GoAway}).Return(tt.writeError)
 			}
-			mockRW.EXPECT().WriteMsg(gomock.Any()).Return(tt.writeError).AnyTimes()
+			mockRW.EXPECT().WriteMsg(&MsgMatcher{p2pcommon.StatusRequest}).Return(tt.writeError).MaxTimes(1)
 
-			h := NewV030StateHS(mockPM, mockActor, logger, myChainID, samplePeerID, dummyReader)
+			h := NewV030VersionedHS(mockPM, mockActor, logger, myChainID, samplePeerID, dummyReader)
 			h.msgRW = mockRW
 			got, err := h.DoForOutbound(context.Background())
 			if (err != nil) != tt.wantErr {
@@ -189,9 +189,9 @@ func TestV030StatusHS_handshakeInboundPeer(t *testing.T) {
 			if tt.wantGoAway {
 				mockRW.EXPECT().WriteMsg(&MsgMatcher{p2pcommon.GoAway}).Return(tt.writeError)
 			}
-			mockRW.EXPECT().WriteMsg(gomock.Any()).Return(tt.writeError).AnyTimes()
+			mockRW.EXPECT().WriteMsg(&MsgMatcher{p2pcommon.StatusRequest}).Return(tt.writeError).MaxTimes(1)
 
-			h := NewV030StateHS(mockPM, mockActor, logger, myChainID, samplePeerID, dummyReader)
+			h := NewV030VersionedHS(mockPM, mockActor, logger, myChainID, samplePeerID, dummyReader)
 			h.msgRW = mockRW
 			got, err := h.DoForInbound(context.Background())
 			if (err != nil) != tt.wantErr {
