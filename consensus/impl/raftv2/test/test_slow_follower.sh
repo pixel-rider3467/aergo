@@ -15,8 +15,8 @@ echo ""
 echo "======== make initial server ========="
 make_node.sh 
 
-checkSync 10001 10002 30
-checkSync 10001 10003 30
+checkSync 10001 10002 60
+checkSync 10001 10003 60
 
 sleep 10
 
