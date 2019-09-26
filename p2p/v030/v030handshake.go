@@ -128,6 +128,23 @@ func (h *V030Handshaker) receiveRemoteStatus(ctx context.Context) (*types.Status
 		return nil, err
 	}
 
+	// convert old fashioned data structure to current versions.
+	//    modify address information to array, and set version to peerAddress
+	sender := remotePeerStatus.Sender
+	if sender == nil {
+		h.sendGoAway("malformed status message")
+		return nil, fmt.Errorf("malformed status message")
+	}
+	if len(sender.Addresses) == 0 {
+		ma, err := types.ToMultiAddr(sender.Address, sender.Port)
+		if err != nil {
+			h.sendGoAway("malformed status message")
+			return nil, err
+		}
+		sender.Addresses = append(sender.Addresses, ma.String())
+	}
+	sender.Version = remotePeerStatus.Version
+
 	return remotePeerStatus, nil
 }
 
@@ -210,6 +227,10 @@ func (h *V030Handshaker) sendGoAway(msg string) {
 
 func createLocalStatus(pm p2pcommon.PeerManager, chainID *types.ChainID, bestBlock *types.Block, genesis []byte) (*types.Status, error) {
 	selfAddr := pm.SelfMeta().ToPeerAddress()
+	// for backward compatibility
+	selfAddr.Address = pm.SelfMeta().PrimaryAddress()
+	selfAddr.Port = pm.SelfMeta().PrimaryPort()
+
 	chainIDbytes, err := chainID.Bytes()
 	if err != nil {
 		return nil, err
