@@ -4,6 +4,7 @@ package contract
 
 import (
 	luacUtil "github.com/aergoio/aergo/cmd/aergoluac/util"
+	"math/big"
 )
 
 func getCompiledABI(code string) ([]byte, error) {
@@ -21,11 +22,11 @@ func NewLuaTxDefBig(sender, contract string, amount *big.Int, code string) *luaT
 	}
 	return &luaTxDef{
 		luaTxContractCommon: luaTxContractCommon{
-			sender:   strHash(sender),
-			contract: strHash(contract),
-			code:     luacUtil.NewLuaCodePayload(luacUtil.NewLuaCode([]byte(code), abi), nil),
-			amount:   amount,
-			txId:     newTxId(),
+			_sender:   strHash(sender),
+			_contract: strHash(contract),
+			_code:     luacUtil.NewLuaCodePayload(luacUtil.NewLuaCode([]byte(code), abi), nil),
+			_amount:   amount,
+			txId:      newTxId(),
 		},
 		cErr: nil,
 	}
