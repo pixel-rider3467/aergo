@@ -1,3 +1,8 @@
+/**
+ *  @file
+ *  @copyright defined in aergo/LICENSE.txt
+ */
+
 package key
 
 import (
@@ -10,11 +15,11 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestSaveAndLoad(t *testing.T) {
+func TestSaveAndLoadOnBadger(t *testing.T) {
 	dir, _ := ioutil.TempDir("", "tmp")
 	defer os.RemoveAll(dir)
 
-	storage := NewBadgerStorage(dir)
+	storage, _ := NewBadgerStorage(dir)
 	expected, err := btcec.NewPrivateKey(btcec.S256())
 	if nil != err {
 		assert.FailNow(t, "Could not create private key", err)
@@ -36,11 +41,11 @@ func TestSaveAndLoad(t *testing.T) {
 	assert.Equalf(t, *expected, *actual, "Wrong exported one")
 }
 
-func TestSaveAndList(t *testing.T) {
+func TestSaveAndListOnBadger(t *testing.T) {
 	dir, _ := ioutil.TempDir("", "tmp")
 	defer os.RemoveAll(dir)
 
-	storage := NewBadgerStorage(dir)
+	storage, _ := NewBadgerStorage(dir)
 	expected, err := btcec.NewPrivateKey(btcec.S256())
 	if nil != err {
 		assert.FailNow(t, "Could not create private key", err)
