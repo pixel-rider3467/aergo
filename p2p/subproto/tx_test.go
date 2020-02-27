@@ -163,6 +163,7 @@ func TestTxRequestHandler_handle(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			mockPM := p2pmock.NewMockPeerManager(ctrl)
+			mockSM := p2pmock.NewMockSyncManager(ctrl)
 			mockActor := p2pmock.NewMockActorService(ctrl)
 			mockRW := p2pmock.NewMockMsgReadWriter(ctrl)
 			mockMF := p2pmock.NewMockMoFactory(ctrl)
@@ -173,13 +174,13 @@ func TestTxRequestHandler_handle(t *testing.T) {
 			mockPeer.EXPECT().SendMessage(mockMo)
 
 			header, body := test.setup(t, mockPM, mockActor, mockMsgHelper, mockMF, mockRW)
-			h := NewTxReqHandler(mockPM, mockPeer, logger, mockActor)
+			h := NewTxReqHandler(mockPM, mockSM, mockPeer, logger, mockActor)
 			h.msgHelper = mockMsgHelper
 
 			//h.Handle(header, body)
 			h.handleTxReq(header, body.Hashes)
 			// wait for handle finished
-			<- h.w
+			<-h.w
 
 			test.verify(t, mockPM, mockActor, mockMsgHelper, mockMF, mockRW)
 		})
@@ -210,6 +211,7 @@ func TestTxRequestHandler_handleBySize(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			mockPM := p2pmock.NewMockPeerManager(ctrl)
+			mockSM := p2pmock.NewMockSyncManager(ctrl)
 			mockMF := &testDoubleMOFactory{}
 			mockPeer := p2pmock.NewMockRemotePeer(ctrl)
 			mockActor := p2pmock.NewMockActorService(ctrl)
@@ -230,13 +232,13 @@ func TestTxRequestHandler_handleBySize(t *testing.T) {
 
 			mockActor.EXPECT().CallRequestDefaultTimeout(message.MemPoolSvc, gomock.AssignableToTypeOf(&message.MemPoolExistEx{})).Return(validBigMempoolRsp, nil)
 
-			h := NewTxReqHandler(mockPM, mockPeer, logger, mockActor)
-			dummyMsg := &testMessage{subProtocol: p2pcommon.GetTXsRequest, id:p2pcommon.NewMsgID()}
+			h := NewTxReqHandler(mockPM, mockSM, mockPeer, logger, mockActor)
+			dummyMsg := &testMessage{subProtocol: p2pcommon.GetTXsRequest, id: p2pcommon.NewMsgID()}
 			msgBody := &types.GetTransactionsRequest{Hashes: make([][]byte, test.hashCnt)}
 			//h.Handle(dummyMsg, msgBody)
 			h.handleTxReq(dummyMsg, msgBody.Hashes)
 			// wait for handle finished
-			<- h.w
+			<-h.w
 
 		})
 	}
@@ -250,7 +252,7 @@ func TestNewTxNoticeHandler_handle(t *testing.T) {
 	var dummyPeerID, _ = types.IDB58Decode("16Uiu2HAmN5YU8V2LnTy9neuuJCLNsxLnd5xVSRZqkjvZUHS3mLoD")
 	var dummyTxHash, _ = enc.ToBytes("4H4zAkAyRV253K5SNBJtBxqUgHEbZcXbWFFc6cmQHY45")
 	sampleMeta := p2pcommon.NewMetaWith1Addr(dummyPeerID, "192.168.1.2", 4321, "v2.0.0")
-	sampleHeader := &testMessage{id:p2pcommon.NewMsgID()}
+	sampleHeader := &testMessage{id: p2pcommon.NewMsgID()}
 
 	var filledArrs = make([]types.TxID, 1)
 	filledArrs[0] = types.ToTxID(dummyTxHash)
@@ -327,7 +329,6 @@ func TestNewTxNoticeHandler_handle(t *testing.T) {
 	}
 }
 
-
 func BenchmarkArrayKey(b *testing.B) {
 	size := 100000
 	const hashSize = 32
@@ -377,7 +378,7 @@ func (tcm MempoolRspTxCountMatcher) Matches(x interface{}) bool {
 }
 
 func (tcm MempoolRspTxCountMatcher) String() string {
-	return fmt.Sprintf("tx count = %d",tcm.matchCnt)
+	return fmt.Sprintf("tx count = %d", tcm.matchCnt)
 }
 
 type TxIDCntMatcher struct {
@@ -393,7 +394,7 @@ func (scm TxIDCntMatcher) Matches(x interface{}) bool {
 }
 
 func (scm TxIDCntMatcher) String() string {
-	return fmt.Sprintf("len(slice) = %d",scm.matchCnt)
+	return fmt.Sprintf("len(slice) = %d", scm.matchCnt)
 }
 
 type WantErrMatcher struct {
@@ -409,6 +410,31 @@ func (tcm WantErrMatcher) Matches(x interface{}) bool {
 }
 
 func (tcm WantErrMatcher) String() string {
-	return fmt.Sprintf("want error = %v",tcm.wantErr)
+	return fmt.Sprintf("want error = %v", tcm.wantErr)
 }
 
+func TestNewTxReqHandler(t *testing.T) {
+	logger := log.NewLogger("p2p.test")
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockPM := p2pmock.NewMockPeerManager(ctrl)
+	mockActor := p2pmock.NewMockActorService(ctrl)
+	mockPeer := p2pmock.NewMockRemotePeer(ctrl)
+	mockSM := p2pmock.NewMockSyncManager(ctrl)
+
+	got := NewTxReqHandler(mockPM, mockSM, mockPeer, logger, mockActor)
+	if got.pm != mockPM {
+		t.Errorf("NewTxReqHandler() member %v is nil ", mockSM)
+	}
+	if got.actor != mockActor {
+		t.Errorf("NewTxReqHandler() member %v is nil ", mockSM)
+	}
+	if got.sm != mockSM {
+		t.Errorf("NewTxReqHandler() member %v is nil ", mockSM)
+	}
+	if got.peer != mockPeer {
+		t.Errorf("NewTxReqHandler() member %v is nil ", mockSM)
+	}
+}
