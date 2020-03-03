@@ -15803,6 +15803,7 @@ SQLITE_PRIVATE void sqlite3BranchClose(Pager *pPager);
 SQLITE_PRIVATE int  sqlite3BranchLoadArray(lmdb *lmdb);
 SQLITE_PRIVATE int  sqlite3BranchFind(lmdb *lmdb, char *name);
 
+SQLITE_PRIVATE int  sqlite3BranchOpenSubDbs(lmdb *lmdb);
 SQLITE_PRIVATE int  sqlite3BranchOpen(lmdb *lmdb, int branch_id, int open_txn);
 SQLITE_PRIVATE int  sqlite3BranchGetMaxPage(lmdb *lmdb, branch_info *branch);
 SQLITE_PRIVATE int  sqlite3BranchGetCommitMaxPage(lmdb *lmdb, branch_info *branch, u64 commit_id, Pgno *pMaxPgno);
@@ -63596,13 +63597,35 @@ SQLITE_PRIVATE int sqlite3BranchInit(Pager *pPager){
   }
 
   /* open the main database */
+
+  /* first try to open it using a read-only transaction */
   if( (rc=mdb_txn_begin(lmdb->env, NULL, MDB_RDONLY, &lmdb->txn)) != MDB_SUCCESS ) goto loc_failed;
-  if( (rc=mdb_dbi_open(lmdb->txn, NULL,   0, &lmdb->main_db))!=MDB_SUCCESS && rc!=MDB_NOTFOUND ) goto loc_failed;
+  if( (rc=mdb_dbi_open(lmdb->txn, NULL,   0, &lmdb->main_db))!=MDB_SUCCESS ) goto loc_open_write;
 #ifndef OMIT_BRANCH_LOG
-  if( (rc=mdb_dbi_open(lmdb->txn, "logs", 0, &lmdb->logs_db))!=MDB_SUCCESS && rc!=MDB_NOTFOUND ) goto loc_failed;
+  if( (rc=mdb_dbi_open(lmdb->txn, "logs", 0, &lmdb->logs_db))!=MDB_SUCCESS ) goto loc_open_write;
 #endif
-  if( (rc=mdb_dbi_open(lmdb->txn, "meta", 0, &lmdb->meta_db))!=MDB_SUCCESS && rc!=MDB_NOTFOUND ) goto loc_failed;
+  if( (rc=mdb_dbi_open(lmdb->txn, "meta", 0, &lmdb->meta_db))!=MDB_SUCCESS ) goto loc_open_write;
+  if( (rc=sqlite3BranchOpenSubDbs(lmdb)) != MDB_SUCCESS ) goto loc_open_write;
+  if( (rc=mdb_txn_commit(lmdb->txn)) != MDB_SUCCESS ) goto loc_open_write;
+
+  goto loc_db_is_open;
+
+loc_open_write:
+  /* it failed to open the db in a read-only transaction, maybe because the db is empty */
+  /* now try to open the database using a write transaction */
+  /* note that this can block if another write txn is open, either on the same or on another thread */
+  mdb_txn_abort(lmdb->txn);
+  lmdb->txn = 0;
+  if( (rc=mdb_txn_begin(lmdb->env, NULL, 0, &lmdb->txn)) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc=mdb_dbi_open(lmdb->txn, NULL,   MDB_CREATE, &lmdb->main_db))!=MDB_SUCCESS ) goto loc_failed;
+#ifndef OMIT_BRANCH_LOG
+  if( (rc=mdb_dbi_open(lmdb->txn, "logs", MDB_CREATE, &lmdb->logs_db))!=MDB_SUCCESS ) goto loc_failed;
+#endif
+  if( (rc=mdb_dbi_open(lmdb->txn, "meta", MDB_CREATE, &lmdb->meta_db))!=MDB_SUCCESS ) goto loc_failed;
+  if( (rc=sqlite3BranchOpenSubDbs(lmdb)) != MDB_SUCCESS ) goto loc_failed;
   if( (rc=mdb_txn_commit(lmdb->txn)) != MDB_SUCCESS ) goto loc_failed;
+
+loc_db_is_open:
   lmdb->txn = 0;
 
   /* store the page size */
@@ -64113,11 +64136,37 @@ loc_failed:
     lmdb->txn = 0;
   }
   if( branch->pages_db ){
-    mdb_dbi_close(lmdb->env, branch->pages_db);
+    //mdb_dbi_close(lmdb->env, branch->pages_db);
     branch->pages_db = 0;
+  }
+  if( branch->maxpg_db ){
+    //mdb_dbi_close(lmdb->env, branch->maxpg_db);
+    branch->maxpg_db = 0;
   }
   return rc;
 
+}
+
+/*
+** Open all sub-dbs used by all the existing branches
+*/
+SQLITE_PRIVATE int sqlite3BranchOpenSubDbs(lmdb *lmdb){
+  int rc, i;
+
+  BRANCHTRACE("sqlite3BranchOpenSubDbs");
+
+  if( !lmdb ) return MDB_INVALID;
+
+  rc = sqlite3BranchLoadArray(lmdb);
+  if( rc ) return MDB_INVALID;
+
+  /* open the sub-dbs */
+  for( i=1; i<=lmdb->num_branches; i++ ){
+    rc = sqlite3BranchOpen(lmdb, i, 0);
+    if( rc ) return MDB_INVALID;
+  }
+
+  return MDB_SUCCESS;
 }
 
 #ifdef UNUSED_FUNCTION
