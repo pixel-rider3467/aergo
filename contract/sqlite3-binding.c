@@ -54576,6 +54576,8 @@ SQLITE_PRIVATE void sqlite3PagerSetFlags(
 }
 #endif
 
+sqlite3_vfs *sqlite3_nullvfs(void);
+
 /*
 ** The following global variable is incremented whenever the library
 ** attempts to open a temporary file.  This information is used for
@@ -54605,6 +54607,7 @@ static int pagerOpentemp(
   sqlite3_file *pFile,  /* Write the file descriptor here */
   int vfsFlags          /* Flags passed through to the VFS */
 ){
+  sqlite3_vfs *pVfs;
   int rc;               /* Return code */
 
 #ifdef SQLITE_TEST
@@ -54613,7 +54616,13 @@ static int pagerOpentemp(
 
   vfsFlags |=  SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
             SQLITE_OPEN_EXCLUSIVE | SQLITE_OPEN_DELETEONCLOSE;
-  rc = sqlite3OsOpen(pPager->pVfs, 0, pFile, vfsFlags, 0);
+  if( pPager->pVfs==sqlite3_nullvfs() ){
+    /* temporary files cannot use the null_vfs */
+    pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
+  } else {
+    pVfs = pPager->pVfs;
+  }
+  rc = sqlite3OsOpen(pVfs, 0, pFile, vfsFlags, 0);
   assert( rc!=SQLITE_OK || isOpen(pFile) );
   return rc;
 }
@@ -55826,7 +55835,7 @@ SQLITE_PRIVATE int sqlite3PagerOpen(
   pPager->pVfs = pVfs;
   pPager->vfsFlags = vfsFlags;
 
-  if( strcmp(pVfs->zName,"null")==0 ){
+  if( pVfs==sqlite3_nullvfs() ){
   //if( sqlite3_uri_boolean(zFilename,"branches",0) ){
     char *zMaxDbSize;
     pPager->useBranches = 1;
@@ -63276,7 +63285,7 @@ SQLITE_PRIVATE int lmdb_error(int rc){
     case EACCES:
       return SQLITE_READONLY;
     case ENOENT:
-      return SQLITE_CANTOPEN;
+      return SQLITE_NOTFOUND;
     case EIO:
       return SQLITE_IOERR;
     case ENOSPC:
@@ -70423,8 +70432,6 @@ static int btreeInvokeBusyHandler(void *pArg){
   return sqlite3InvokeBusyHandler(&pBt->db->busyHandler,
                                   sqlite3PagerFile(pBt->pPager));
 }
-
-sqlite3_vfs *sqlite3_nullvfs(void);
 
 /*
 ** Open a database file.
@@ -97935,9 +97942,16 @@ static int vdbeSorterOpenTempFile(
   i64 nExtend,                    /* Attempt to extend file to this size */
   sqlite3_file **ppFd
 ){
+  sqlite3_vfs *pVfs;
   int rc;
   if( sqlite3FaultSim(202) ) return SQLITE_IOERR_ACCESS;
-  rc = sqlite3OsOpenMalloc(db->pVfs, 0, ppFd,
+  if( db->pVfs==sqlite3_nullvfs() ){
+    /* temporary files cannot use the null_vfs */
+    pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
+  } else {
+    pVfs = db->pVfs;
+  }
+  rc = sqlite3OsOpenMalloc(pVfs, 0, ppFd,
       SQLITE_OPEN_TEMP_JOURNAL |
       SQLITE_OPEN_READWRITE    | SQLITE_OPEN_CREATE |
       SQLITE_OPEN_EXCLUSIVE    | SQLITE_OPEN_DELETEONCLOSE, &rc
@@ -99748,6 +99762,11 @@ SQLITE_PRIVATE int sqlite3JournalOpen(
   int nSpill                 /* Bytes buffered before opening the file */
 ){
   MemJournal *p = (MemJournal*)pJfd;
+
+  if( pVfs==sqlite3_nullvfs() ){
+    /* journal files cannot use the null_vfs */
+    pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
+  }
 
   /* Zero the file-handle object. If nSpill was passed zero, initialize
   ** it using the sqlite3OsOpen() function of the underlying VFS. In this
@@ -110964,7 +110983,8 @@ static void attachFunc(
     ** or may not be initialized.
     */
     flags = db->openFlags;
-    if( strcmp(db->pVfs->zName,"null")==0 ){
+    if( db->pVfs==sqlite3_nullvfs() ){
+      /* attached databases cannot be branched */
       pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
     } else {
       pVfs = db->pVfs;
@@ -115982,11 +116002,13 @@ SQLITE_PRIVATE int sqlite3OpenTempDatabase(Parse *pParse){
           SQLITE_OPEN_DELETEONCLOSE |
           SQLITE_OPEN_TEMP_DB;
 
-    if( strcmp(db->pVfs->zName,"null")==0 ){
+    if( db->pVfs==sqlite3_nullvfs() ){
+      /* temporary files cannot use the null_vfs */
       pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
     } else {
       pVfs = db->pVfs;
     }
+    BRANCHTRACE("sqlite3OpenTempDatabase vfs='%s'", pVfs->zName);
     rc = sqlite3BtreeOpen(pVfs, 0, db, &pBt, 0, flags);
     if( rc!=SQLITE_OK ){
       sqlite3ErrorMsg(pParse, "unable to open a temporary database "
@@ -159745,7 +159767,7 @@ sqlite3_vfs *sqlite3_nullvfs(void){
     sizeof(NullFile),     /* szOsFile */
     NULLVFS_MAXPATHNAME,  /* mxPathname */
     0,                    /* pNext */
-    "null",               /* zName */
+    "nullvfs",            /* zName */
     0,                    /* pAppData */
     nullOpen,             /* xOpen */
     nullDelete,           /* xDelete */
@@ -162618,7 +162640,7 @@ SQLITE_PRIVATE int sqlite3ParseUri(
     if( zActive && strcmp(zActive,"on")==0 ){
       BRANCHTRACE("registering null VFS");
       rc = sqlite3_vfs_register(sqlite3_nullvfs(), 0);
-      zVfs = "null";
+      zVfs = "nullvfs";
     }
   }
   BRANCHTRACE("VFS: %s", zVfs);
