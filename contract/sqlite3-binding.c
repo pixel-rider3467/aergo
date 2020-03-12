@@ -119865,8 +119865,8 @@ SQLITE_PRIVATE void sqlite3RegisterBuiltinFunctions(void){
     FUNCTION(sqlite_log,         2, 0, 0, errlogFunc       ),
     */
     FUNCTION(quote,              1, 0, 0, quoteFunc        ),
-    /*
     VFUNCTION(last_insert_rowid, 0, 0, 0, last_insert_rowid),
+    /*
     VFUNCTION(changes,           0, 0, 0, changes          ),
     VFUNCTION(total_changes,     0, 0, 0, total_changes    ),
     */
