@@ -157091,7 +157091,12 @@ static YYACTIONTYPE yy_reduce(
 }
         break;
       case 261: /* raisetype ::= ROLLBACK */
-{yymsp[0].minor.yy96 = OE_Rollback;}
+{
+  /*raisetype ::= ROLLBACK(R). */
+  /*yymsp[0].minor.yy96 = OE_Rollback;*/
+  Token t = yymsp[0].minor.yy0;
+  sqlite3ErrorMsg(pParse, "near \"%T\": syntax error", &t);
+}
         break;
       case 263: /* raisetype ::= FAIL */
 {yymsp[0].minor.yy96 = OE_Fail;}
