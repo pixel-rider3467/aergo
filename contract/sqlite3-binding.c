@@ -63601,7 +63601,7 @@ SQLITE_PRIVATE int sqlite3BranchInit(Pager *pPager){
     /* create and open a new LMDB environment */
     if( (rc=mdb_env_create(&lmdb->env)) != MDB_SUCCESS ) goto loc_failed;
     if( (rc=mdb_env_set_maxdbs(lmdb->env,1024)) != MDB_SUCCESS ) goto loc_failed;
-    if( (rc=mdb_env_set_mapsize(lmdb->env,2*pPager->max_db_size)) != MDB_SUCCESS ) goto loc_failed;
+    if( (rc=mdb_env_set_mapsize(lmdb->env,pPager->max_db_size)) != MDB_SUCCESS ) goto loc_failed;
     if( (rc=mdb_env_open(lmdb->env,pPager->zFilename,MDB_NOSUBDIR|MDB_NOTLS,0664)) != MDB_SUCCESS ) goto loc_failed;
   }
 
