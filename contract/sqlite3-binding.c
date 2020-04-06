@@ -15803,6 +15803,7 @@ SQLITE_PRIVATE void sqlite3BranchClose(Pager *pPager);
 SQLITE_PRIVATE int  sqlite3BranchLoadArray(lmdb *lmdb);
 SQLITE_PRIVATE int  sqlite3BranchFind(lmdb *lmdb, char *name);
 
+SQLITE_PRIVATE int  sqlite3BranchOpenSubDbs(lmdb *lmdb);
 SQLITE_PRIVATE int  sqlite3BranchOpen(lmdb *lmdb, int branch_id, int open_txn);
 SQLITE_PRIVATE int  sqlite3BranchGetMaxPage(lmdb *lmdb, branch_info *branch);
 SQLITE_PRIVATE int  sqlite3BranchGetCommitMaxPage(lmdb *lmdb, branch_info *branch, u64 commit_id, Pgno *pMaxPgno);
@@ -54575,6 +54576,8 @@ SQLITE_PRIVATE void sqlite3PagerSetFlags(
 }
 #endif
 
+sqlite3_vfs *sqlite3_nullvfs(void);
+
 /*
 ** The following global variable is incremented whenever the library
 ** attempts to open a temporary file.  This information is used for
@@ -54604,6 +54607,7 @@ static int pagerOpentemp(
   sqlite3_file *pFile,  /* Write the file descriptor here */
   int vfsFlags          /* Flags passed through to the VFS */
 ){
+  sqlite3_vfs *pVfs;
   int rc;               /* Return code */
 
 #ifdef SQLITE_TEST
@@ -54612,7 +54616,13 @@ static int pagerOpentemp(
 
   vfsFlags |=  SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
             SQLITE_OPEN_EXCLUSIVE | SQLITE_OPEN_DELETEONCLOSE;
-  rc = sqlite3OsOpen(pPager->pVfs, 0, pFile, vfsFlags, 0);
+  if( pPager->pVfs==sqlite3_nullvfs() ){
+    /* temporary files cannot use the null_vfs */
+    pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
+  } else {
+    pVfs = pPager->pVfs;
+  }
+  rc = sqlite3OsOpen(pVfs, 0, pFile, vfsFlags, 0);
   assert( rc!=SQLITE_OK || isOpen(pFile) );
   return rc;
 }
@@ -55825,7 +55835,7 @@ SQLITE_PRIVATE int sqlite3PagerOpen(
   pPager->pVfs = pVfs;
   pPager->vfsFlags = vfsFlags;
 
-  if( strcmp(pVfs->zName,"null")==0 ){
+  if( pVfs==sqlite3_nullvfs() ){
   //if( sqlite3_uri_boolean(zFilename,"branches",0) ){
     char *zMaxDbSize;
     pPager->useBranches = 1;
@@ -63275,7 +63285,7 @@ SQLITE_PRIVATE int lmdb_error(int rc){
     case EACCES:
       return SQLITE_READONLY;
     case ENOENT:
-      return SQLITE_CANTOPEN;
+      return SQLITE_NOTFOUND;
     case EIO:
       return SQLITE_IOERR;
     case ENOSPC:
@@ -63596,13 +63606,35 @@ SQLITE_PRIVATE int sqlite3BranchInit(Pager *pPager){
   }
 
   /* open the main database */
+
+  /* first try to open it using a read-only transaction */
   if( (rc=mdb_txn_begin(lmdb->env, NULL, MDB_RDONLY, &lmdb->txn)) != MDB_SUCCESS ) goto loc_failed;
-  if( (rc=mdb_dbi_open(lmdb->txn, NULL,   0, &lmdb->main_db))!=MDB_SUCCESS && rc!=MDB_NOTFOUND ) goto loc_failed;
+  if( (rc=mdb_dbi_open(lmdb->txn, NULL,   0, &lmdb->main_db))!=MDB_SUCCESS ) goto loc_open_write;
 #ifndef OMIT_BRANCH_LOG
-  if( (rc=mdb_dbi_open(lmdb->txn, "logs", 0, &lmdb->logs_db))!=MDB_SUCCESS && rc!=MDB_NOTFOUND ) goto loc_failed;
+  if( (rc=mdb_dbi_open(lmdb->txn, "logs", 0, &lmdb->logs_db))!=MDB_SUCCESS ) goto loc_open_write;
 #endif
-  if( (rc=mdb_dbi_open(lmdb->txn, "meta", 0, &lmdb->meta_db))!=MDB_SUCCESS && rc!=MDB_NOTFOUND ) goto loc_failed;
+  if( (rc=mdb_dbi_open(lmdb->txn, "meta", 0, &lmdb->meta_db))!=MDB_SUCCESS ) goto loc_open_write;
+  if( (rc=sqlite3BranchOpenSubDbs(lmdb)) != MDB_SUCCESS ) goto loc_open_write;
+  if( (rc=mdb_txn_commit(lmdb->txn)) != MDB_SUCCESS ) goto loc_open_write;
+
+  goto loc_db_is_open;
+
+loc_open_write:
+  /* it failed to open the db in a read-only transaction, maybe because the db is empty */
+  /* now try to open the database using a write transaction */
+  /* note that this can block if another write txn is open, either on the same or on another thread */
+  mdb_txn_abort(lmdb->txn);
+  lmdb->txn = 0;
+  if( (rc=mdb_txn_begin(lmdb->env, NULL, 0, &lmdb->txn)) != MDB_SUCCESS ) goto loc_failed;
+  if( (rc=mdb_dbi_open(lmdb->txn, NULL,   MDB_CREATE, &lmdb->main_db))!=MDB_SUCCESS ) goto loc_failed;
+#ifndef OMIT_BRANCH_LOG
+  if( (rc=mdb_dbi_open(lmdb->txn, "logs", MDB_CREATE, &lmdb->logs_db))!=MDB_SUCCESS ) goto loc_failed;
+#endif
+  if( (rc=mdb_dbi_open(lmdb->txn, "meta", MDB_CREATE, &lmdb->meta_db))!=MDB_SUCCESS ) goto loc_failed;
+  if( (rc=sqlite3BranchOpenSubDbs(lmdb)) != MDB_SUCCESS ) goto loc_failed;
   if( (rc=mdb_txn_commit(lmdb->txn)) != MDB_SUCCESS ) goto loc_failed;
+
+loc_db_is_open:
   lmdb->txn = 0;
 
   /* store the page size */
@@ -64113,11 +64145,37 @@ loc_failed:
     lmdb->txn = 0;
   }
   if( branch->pages_db ){
-    mdb_dbi_close(lmdb->env, branch->pages_db);
+    //mdb_dbi_close(lmdb->env, branch->pages_db);
     branch->pages_db = 0;
+  }
+  if( branch->maxpg_db ){
+    //mdb_dbi_close(lmdb->env, branch->maxpg_db);
+    branch->maxpg_db = 0;
   }
   return rc;
 
+}
+
+/*
+** Open all sub-dbs used by all the existing branches
+*/
+SQLITE_PRIVATE int sqlite3BranchOpenSubDbs(lmdb *lmdb){
+  int rc, i;
+
+  BRANCHTRACE("sqlite3BranchOpenSubDbs");
+
+  if( !lmdb ) return MDB_INVALID;
+
+  rc = sqlite3BranchLoadArray(lmdb);
+  if( rc ) return MDB_INVALID;
+
+  /* open the sub-dbs */
+  for( i=1; i<=lmdb->num_branches; i++ ){
+    rc = sqlite3BranchOpen(lmdb, i, 0);
+    if( rc ) return MDB_INVALID;
+  }
+
+  return MDB_SUCCESS;
 }
 
 #ifdef UNUSED_FUNCTION
@@ -70374,8 +70432,6 @@ static int btreeInvokeBusyHandler(void *pArg){
   return sqlite3InvokeBusyHandler(&pBt->db->busyHandler,
                                   sqlite3PagerFile(pBt->pPager));
 }
-
-sqlite3_vfs *sqlite3_nullvfs(void);
 
 /*
 ** Open a database file.
@@ -97886,9 +97942,16 @@ static int vdbeSorterOpenTempFile(
   i64 nExtend,                    /* Attempt to extend file to this size */
   sqlite3_file **ppFd
 ){
+  sqlite3_vfs *pVfs;
   int rc;
   if( sqlite3FaultSim(202) ) return SQLITE_IOERR_ACCESS;
-  rc = sqlite3OsOpenMalloc(db->pVfs, 0, ppFd,
+  if( db->pVfs==sqlite3_nullvfs() ){
+    /* temporary files cannot use the null_vfs */
+    pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
+  } else {
+    pVfs = db->pVfs;
+  }
+  rc = sqlite3OsOpenMalloc(pVfs, 0, ppFd,
       SQLITE_OPEN_TEMP_JOURNAL |
       SQLITE_OPEN_READWRITE    | SQLITE_OPEN_CREATE |
       SQLITE_OPEN_EXCLUSIVE    | SQLITE_OPEN_DELETEONCLOSE, &rc
@@ -99699,6 +99762,11 @@ SQLITE_PRIVATE int sqlite3JournalOpen(
   int nSpill                 /* Bytes buffered before opening the file */
 ){
   MemJournal *p = (MemJournal*)pJfd;
+
+  if( pVfs==sqlite3_nullvfs() ){
+    /* journal files cannot use the null_vfs */
+    pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
+  }
 
   /* Zero the file-handle object. If nSpill was passed zero, initialize
   ** it using the sqlite3OsOpen() function of the underlying VFS. In this
@@ -110915,7 +110983,8 @@ static void attachFunc(
     ** or may not be initialized.
     */
     flags = db->openFlags;
-    if( strcmp(db->pVfs->zName,"null")==0 ){
+    if( db->pVfs==sqlite3_nullvfs() ){
+      /* attached databases cannot be branched */
       pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
     } else {
       pVfs = db->pVfs;
@@ -115933,11 +116002,13 @@ SQLITE_PRIVATE int sqlite3OpenTempDatabase(Parse *pParse){
           SQLITE_OPEN_DELETEONCLOSE |
           SQLITE_OPEN_TEMP_DB;
 
-    if( strcmp(db->pVfs->zName,"null")==0 ){
+    if( db->pVfs==sqlite3_nullvfs() ){
+      /* temporary files cannot use the null_vfs */
       pVfs = sqlite3_vfs_find(NULL); /* returns the default VFS */
     } else {
       pVfs = db->pVfs;
     }
+    BRANCHTRACE("sqlite3OpenTempDatabase vfs='%s'", pVfs->zName);
     rc = sqlite3BtreeOpen(pVfs, 0, db, &pBt, 0, flags);
     if( rc!=SQLITE_OK ){
       sqlite3ErrorMsg(pParse, "unable to open a temporary database "
@@ -119794,8 +119865,8 @@ SQLITE_PRIVATE void sqlite3RegisterBuiltinFunctions(void){
     FUNCTION(sqlite_log,         2, 0, 0, errlogFunc       ),
     */
     FUNCTION(quote,              1, 0, 0, quoteFunc        ),
-    /*
     VFUNCTION(last_insert_rowid, 0, 0, 0, last_insert_rowid),
+    /*
     VFUNCTION(changes,           0, 0, 0, changes          ),
     VFUNCTION(total_changes,     0, 0, 0, total_changes    ),
     */
@@ -157020,7 +157091,12 @@ static YYACTIONTYPE yy_reduce(
 }
         break;
       case 261: /* raisetype ::= ROLLBACK */
-{yymsp[0].minor.yy96 = OE_Rollback;}
+{
+  /*raisetype ::= ROLLBACK(R). */
+  /*yymsp[0].minor.yy96 = OE_Rollback;*/
+  Token t = yymsp[0].minor.yy0;
+  sqlite3ErrorMsg(pParse, "near \"%T\": syntax error", &t);
+}
         break;
       case 263: /* raisetype ::= FAIL */
 {yymsp[0].minor.yy96 = OE_Fail;}
@@ -159696,7 +159772,7 @@ sqlite3_vfs *sqlite3_nullvfs(void){
     sizeof(NullFile),     /* szOsFile */
     NULLVFS_MAXPATHNAME,  /* mxPathname */
     0,                    /* pNext */
-    "null",               /* zName */
+    "nullvfs",            /* zName */
     0,                    /* pAppData */
     nullOpen,             /* xOpen */
     nullDelete,           /* xDelete */
@@ -162569,7 +162645,7 @@ SQLITE_PRIVATE int sqlite3ParseUri(
     if( zActive && strcmp(zActive,"on")==0 ){
       BRANCHTRACE("registering null VFS");
       rc = sqlite3_vfs_register(sqlite3_nullvfs(), 0);
-      zVfs = "null";
+      zVfs = "nullvfs";
     }
   }
   BRANCHTRACE("VFS: %s", zVfs);
