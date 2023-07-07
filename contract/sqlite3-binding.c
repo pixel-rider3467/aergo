@@ -131860,7 +131860,10 @@ SQLITE_PRIVATE int sqlite3ColumnsFromExprList(
         if( zName[j]==':' ) nName = j;
       }
       zName = sqlite3MPrintf(db, "%.*z:%u", nName, zName, ++cnt);
-      if( cnt>3 ) sqlite3_randomness(sizeof(cnt), &cnt);
+      if( cnt>4 ){
+        sqlite3ErrorMsg(pParse, "too many duplicate column name \"%.*s\", max: 5", nName, zName);
+        break;
+      }
     }
     pCol->zName = zName;
     sqlite3ColumnPropertiesFromName(0, pCol);
